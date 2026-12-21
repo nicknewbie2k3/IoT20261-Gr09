@@ -1,4 +1,5 @@
 import datetime
+import statistics
 import threading
 
 import db
@@ -6,6 +7,32 @@ import db
 
 def _clamp(val, lo, hi):
     return max(lo, min(hi, val))
+
+
+def compute_median_ewma(values, window=5, alpha=0.25):
+    """Apply Rolling Median(window) to reject spikes, then EWMA(alpha) to smooth burst noise."""
+    clean = [float(v) for v in values if v is not None]
+    if not clean:
+        return None, None
+    medians = []
+    for i in range(len(clean)):
+        start = max(0, i - window + 1)
+        medians.append(statistics.median(clean[start : i + 1]))
+    ewma = medians[0]
+    for m in medians[1:]:
+        ewma = alpha * m + (1.0 - alpha) * ewma
+    return round(medians[-1], 2), round(ewma, 2)
+
+
+def hysteresis_step(filtered_value, target, tolerance, prev_active):
+    """Schmitt-trigger hysteresis: ON below (target - tol), OFF at/above (target + tol), hold inside deadband."""
+    low_thresh = float(target) - float(tolerance)
+    high_thresh = float(target) + float(tolerance)
+    if filtered_value < low_thresh:
+        return True
+    if filtered_value >= high_thresh:
+        return False
+    return bool(prev_active)
 
 
 def _format_duration(seconds):
@@ -68,7 +95,7 @@ def raw_to_soil_moisture_pct(raw_val, settings):
     return round(_clamp(pct, 0.0, 100.0), 1)
 
 
-def analyze_water(current_raw, settings):
+def analyze_water(current_raw, settings, history_raw=None, prev_active=False):
     if current_raw is None:
         return None
     current = float(current_raw)
@@ -79,50 +106,67 @@ def analyze_water(current_raw, settings):
     sensor_max = max(float(settings["water_sensor_max"]), 1.0)
     auto_on = bool(settings["auto_control_enabled"])
 
-    delta = target - current
+    series = list(history_raw) if history_raw else [current]
+    if not series or series[-1] != current:
+        series.append(current)
+    median5, ewma = compute_median_ewma(series, window=5, alpha=0.25)
+    filtered = ewma if ewma is not None else current
+
+    delta = target - filtered
     current_pct = round(_clamp((current / sensor_max) * 100.0, 0.0, 100.0), 1)
+    filtered_pct = round(_clamp((filtered / sensor_max) * 100.0, 0.0, 100.0), 1)
     target_pct = round(_clamp((target / sensor_max) * 100.0, 0.0, 100.0), 1)
-    alert = _evaluate_alert("water_level", "Water Level", " raw", current, min_val, max_val)
+    alert = _evaluate_alert("water_level", "Water Level", " raw", filtered, min_val, max_val)
     span = max((max_val - min_val) * 0.5, 200.0)
-    est_volume_ml = round(abs(delta) * 0.5, 1)
+    est_volume_ml = round(max(0.0, delta) * 0.5, 1)
 
     if not auto_on:
+        should_add = False
         actuator = "add_water"
         action = "HOLD"
         intensity = 0
         status = "PAUSED"
         reason = "Auto Mode paused. Add Water OFF."
-    elif delta > tol:
-        intensity = int(round(_clamp((abs(delta) / span) * 100.0, 20.0, 100.0)))
-        actuator = "add_water"
-        action = "INCREASE"
-        status = "ADD_WATER"
-        reason = f"Water level {current_pct}% below target {target_pct}% — Add Water ON ({intensity}%, est. +{est_volume_ml} ml)."
-    elif delta < -tol:
-        intensity = 0
-        actuator = "add_water"
-        action = "HOLD"
-        status = "ABOVE_TARGET"
-        reason = f"Water level {current_pct}% above target {target_pct}% — Add Water OFF."
     else:
-        intensity = 0
-        actuator = "add_water"
-        action = "HOLD"
-        status = "ON_TARGET"
-        reason = f"Water level {current_pct}% on target — Add Water OFF."
+        should_add = hysteresis_step(filtered, target, tol, prev_active)
+        if should_add:
+            intensity = int(round(_clamp((max(abs(delta), tol) / span) * 100.0, 20.0, 100.0)))
+            actuator = "add_water"
+            action = "INCREASE"
+            status = "ADD_WATER"
+            reason = (
+                f"Water EWMA {filtered_pct}% (med5 {int(median5)} raw) below target {target_pct}% (±{int(tol)} raw) "
+                f"— Add Water ON ({intensity}%, est. +{est_volume_ml} ml)."
+            )
+        elif filtered > target + tol:
+            intensity = 0
+            actuator = "add_water"
+            action = "HOLD"
+            status = "ABOVE_TARGET"
+            reason = f"Water EWMA {filtered_pct}% above target {target_pct}% — Add Water OFF."
+        else:
+            intensity = 0
+            actuator = "add_water"
+            action = "HOLD"
+            status = "ON_TARGET"
+            reason = f"Water EWMA {filtered_pct}% on target — Add Water OFF."
 
     return {
         "parameter": "water_level",
         "label": "Water Level",
         "unit": "raw",
         "current": round(current, 1),
+        "filtered": round(filtered, 1),
+        "median5": round(median5, 1) if median5 is not None else round(current, 1),
         "current_percent": current_pct,
+        "filtered_percent": filtered_pct,
         "target": round(target, 1),
         "target_percent": target_pct,
         "min": min_val,
         "max": max_val,
         "tolerance": tol,
         "delta": round(delta, 1),
+        "hysteresis_active": should_add,
         "status": status,
         "actuator": actuator,
         "action": action,
@@ -132,7 +176,7 @@ def analyze_water(current_raw, settings):
     }
 
 
-def analyze_soil_moisture(current_raw, settings):
+def analyze_soil_moisture(current_raw, settings, history_pct=None, prev_active=False):
     if current_raw is None:
         return None
     raw_val = float(current_raw)
@@ -143,46 +187,61 @@ def analyze_soil_moisture(current_raw, settings):
     tol = float(settings["soil_tolerance"])
     auto_on = bool(settings["auto_control_enabled"])
 
-    delta = target - current
-    alert = _evaluate_alert("soil_moisture", "Dirt Moisture", "%", current, min_val, max_val)
+    series = list(history_pct) if history_pct else [current]
+    if not series or series[-1] != current:
+        series.append(current)
+    median5, ewma = compute_median_ewma(series, window=5, alpha=0.25)
+    filtered = ewma if ewma is not None else current
+
+    delta = target - filtered
+    alert = _evaluate_alert("soil_moisture", "Dirt Moisture", "%", filtered, min_val, max_val)
     span = max((max_val - min_val) * 0.5, 15.0)
 
     if not auto_on:
+        should_add = False
         actuator = "add_water"
         action = "HOLD"
         intensity = 0
         status = "PAUSED"
         reason = "Auto Mode paused. Add Water OFF."
-    elif delta > tol:
-        intensity = int(round(_clamp((abs(delta) / span) * 100.0, 20.0, 100.0)))
-        actuator = "add_water"
-        action = "INCREASE"
-        status = "ADD_WATER"
-        reason = f"Dirt moisture {current:.1f}% ({int(raw_val)} raw) below target {target:.0f}% — Add Water ON ({intensity}%)."
-    elif delta < -tol:
-        intensity = 0
-        actuator = "add_water"
-        action = "HOLD"
-        status = "ABOVE_TARGET"
-        reason = f"Dirt moisture {current:.1f}% ({int(raw_val)} raw) above target {target:.0f}% — Add Water OFF."
     else:
-        intensity = 0
-        actuator = "add_water"
-        action = "HOLD"
-        status = "ON_TARGET"
-        reason = f"Dirt moisture {current:.1f}% ({int(raw_val)} raw) on target — Add Water OFF."
+        should_add = hysteresis_step(filtered, target, tol, prev_active)
+        if should_add:
+            intensity = int(round(_clamp((max(abs(delta), tol) / span) * 100.0, 20.0, 100.0)))
+            actuator = "add_water"
+            action = "INCREASE"
+            status = "ADD_WATER"
+            reason = (
+                f"Dirt EWMA {filtered:.1f}% (med5 {median5:.1f}%, raw {int(raw_val)}) below target "
+                f"{target:.0f}% (±{tol:.0f}%) — Add Water ON ({intensity}%)."
+            )
+        elif filtered > target + tol:
+            intensity = 0
+            actuator = "add_water"
+            action = "HOLD"
+            status = "ABOVE_TARGET"
+            reason = f"Dirt EWMA {filtered:.1f}% above target {target:.0f}% — Add Water OFF."
+        else:
+            intensity = 0
+            actuator = "add_water"
+            action = "HOLD"
+            status = "ON_TARGET"
+            reason = f"Dirt EWMA {filtered:.1f}% on target — Add Water OFF."
 
     return {
         "parameter": "soil_moisture",
         "label": "Dirt Moisture",
         "unit": "%",
         "current": current,
+        "filtered": round(filtered, 1),
+        "median5": round(median5, 1) if median5 is not None else current,
         "current_raw": int(round(raw_val)),
         "target": round(target, 1),
         "min": min_val,
         "max": max_val,
         "tolerance": tol,
         "delta": round(delta, 1),
+        "hysteresis_active": should_add,
         "status": status,
         "actuator": actuator,
         "action": action,
@@ -335,10 +394,30 @@ def _apply_inactive_pause(analysis, health):
     return analysis
 
 
-def analyze_all(readings, settings):
+def analyze_all(readings, settings, history=None, prev_hysteresis=None):
+    hist = history or {}
+    prev = prev_hysteresis or {}
+    water_hist = [r["water_level_raw"] for r in hist.get("water_level", []) if r.get("water_level_raw") is not None]
+    soil_hist = [
+        r["soil_moisture_pct"]
+        if r.get("soil_moisture_pct") is not None
+        else raw_to_soil_moisture_pct(r["soil_moisture_raw"], settings)
+        for r in hist.get("soil_moisture", [])
+        if r.get("soil_moisture_raw") is not None or r.get("soil_moisture_pct") is not None
+    ]
     return {
-        "water_level": analyze_water(readings.get("water_level_raw"), settings),
-        "soil_moisture": analyze_soil_moisture(readings.get("soil_moisture_raw"), settings),
+        "water_level": analyze_water(
+            readings.get("water_level_raw"),
+            settings,
+            history_raw=water_hist,
+            prev_active=prev.get("water_level", False),
+        ),
+        "soil_moisture": analyze_soil_moisture(
+            readings.get("soil_moisture_raw"),
+            settings,
+            history_pct=soil_hist,
+            prev_active=prev.get("soil_moisture", False),
+        ),
         "temperature": analyze_temperature(readings.get("temperature"), settings),
         "humidity": analyze_humidity(readings.get("humidity"), settings),
     }
@@ -357,6 +436,7 @@ class ControlEngine:
         self._last_action_state = {}
         self._last_alert_state = {}
         self._last_inactive_state = {}
+        self._hysteresis_state = {}
 
         # Cached sets, per-device snapshots, histories, and logs
         self.cached_sets = []
@@ -364,6 +444,7 @@ class ControlEngine:
         self.histories = {}
         self.cached_action_logs = []
         self.cached_alert_logs = []
+        self._settings_version = {}
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -476,11 +557,45 @@ class ControlEngine:
     def evaluate_device(self, set_row, force_log=False):
         device_id = set_row["device_id"]
         set_label = set_row.get("position_name") or device_id
+        with self._lock:
+            start_ver = self._settings_version.get(device_id, 0)
+            prev_hyst = dict(self._hysteresis_state.get(device_id, {}))
+
         settings = db.get_settings(device_id)
         readings = db.get_latest_sensor_readings(device_id)
+        raw_hist = db.get_sensor_history(device_id=device_id, limit=60)
+        soil_with_pct = [
+            {
+                "soil_moisture_raw": r["soil_moisture_raw"],
+                "soil_moisture_pct": raw_to_soil_moisture_pct(r["soil_moisture_raw"], settings),
+                "recorded_at": r["recorded_at"],
+            }
+            for r in raw_hist.get("soil_moisture", [])
+        ]
+        hist_obj = {
+            "mode": "live_db",
+            "device_id": device_id,
+            "dht11": raw_hist.get("dht11", []),
+            "water_level": raw_hist.get("water_level", []),
+            "soil_moisture": soil_with_pct,
+        }
+
         sensor_health = evaluate_sensor_health(readings, settings)
-        analysis = analyze_all(readings, settings)
+        analysis = analyze_all(readings, settings, history=hist_obj, prev_hysteresis=prev_hyst)
         _apply_inactive_pause(analysis, sensor_health)
+
+        new_hyst = {
+            "water_level": bool(
+                analysis.get("water_level")
+                and not analysis["water_level"].get("inactive")
+                and analysis["water_level"].get("hysteresis_active")
+            ),
+            "soil_moisture": bool(
+                analysis.get("soil_moisture")
+                and not analysis["soil_moisture"].get("inactive")
+                and analysis["soil_moisture"].get("hysteresis_active")
+            ),
+        }
 
         self._record_inactivity_alert(device_id, set_label, sensor_health)
         self._record_transitions(device_id, set_label, analysis, force_log=force_log)
@@ -495,23 +610,7 @@ class ControlEngine:
                 w_item["intensity_percent"] if water_needs_add else 0,
                 s_item["intensity_percent"] if soil_needs_add else 0,
             ),
-        }
-
-        raw_hist = db.get_sensor_history(device_id=device_id, limit=60)
-        soil_with_pct = [
-            {
-                "soil_moisture_raw": r["soil_moisture_raw"],
-                "soil_moisture_pct": raw_to_soil_moisture_pct(r["soil_moisture_raw"], settings),
-                "recorded_at": r["recorded_at"],
-            }
-            for r in raw_hist.get("soil_moisture", [])
-        ]
-        self.histories[device_id] = {
-            "mode": "live_db",
-            "device_id": device_id,
-            "dht11": raw_hist.get("dht11", []),
-            "water_level": raw_hist.get("water_level", []),
-            "soil_moisture": soil_with_pct,
+            "method": "median5_ewma_hysteresis",
         }
 
         snapshot = {
@@ -525,17 +624,80 @@ class ControlEngine:
             "analysis": analysis,
             "server_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
-        self.snapshots[device_id] = snapshot
-        return snapshot
+
+        with self._lock:
+            self.histories[device_id] = hist_obj
+            self._hysteresis_state[device_id] = new_hyst
+            # Do not overwrite a newer user settings update that landed mid-poll
+            if self._settings_version.get(device_id, 0) == start_ver:
+                self.snapshots[device_id] = snapshot
+            elif device_id in self.snapshots:
+                newer_settings = self.snapshots[device_id]["settings"]
+                self.snapshots[device_id] = self._rebuild_snapshot_in_memory(
+                    device_id, set_row, readings, newer_settings
+                )
+            else:
+                self.snapshots[device_id] = snapshot
+            return self.snapshots[device_id]
+
+    def _rebuild_snapshot_in_memory(self, device_id, set_row, readings, settings):
+        hist_obj = self.histories.get(device_id)
+        prev_hyst = self._hysteresis_state.get(device_id, {})
+        sensor_health = evaluate_sensor_health(readings, settings)
+        analysis = analyze_all(readings, settings, history=hist_obj, prev_hysteresis=prev_hyst)
+        _apply_inactive_pause(analysis, sensor_health)
+
+        w_item = analysis.get("water_level")
+        s_item = analysis.get("soil_moisture")
+        water_needs_add = bool(w_item and not w_item.get("inactive") and w_item.get("action") == "INCREASE")
+        soil_needs_add = bool(s_item and not s_item.get("inactive") and s_item.get("action") == "INCREASE")
+        self._hysteresis_state[device_id] = {
+            "water_level": water_needs_add,
+            "soil_moisture": soil_needs_add,
+        }
+        add_water_relay = {
+            "active": bool(settings.get("auto_control_enabled")) and (water_needs_add or soil_needs_add),
+            "intensity_percent": max(
+                w_item["intensity_percent"] if water_needs_add else 0,
+                s_item["intensity_percent"] if soil_needs_add else 0,
+            ),
+            "method": "median5_ewma_hysteresis",
+        }
+        return {
+            "mode": "live_db",
+            "device_id": device_id,
+            "set_info": set_row,
+            "sensor_health": sensor_health,
+            "add_water_relay": add_water_relay,
+            "readings": readings,
+            "settings": settings,
+            "analysis": analysis,
+            "server_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    def apply_settings_in_cache(self, device_id, updated_settings):
+        """Immediately recompute analysis & relay state in memory without blocking on extra DB queries."""
+        with self._lock:
+            self._settings_version[device_id] = self._settings_version.get(device_id, 0) + 1
+            existing = self.snapshots.get(device_id)
+            set_row = (
+                existing["set_info"]
+                if existing
+                else next((s for s in self.cached_sets if s["device_id"] == device_id), {"device_id": device_id})
+            )
+            readings = existing["readings"] if existing else {}
+            snap = self._rebuild_snapshot_in_memory(device_id, set_row, readings, updated_settings)
+            self.snapshots[device_id] = snap
+            return snap
 
     def evaluate_all(self, force_log=False):
+        db.discover_new_devices()
+        sets = db.list_sensor_sets()
         with self._lock:
-            db.discover_new_devices()
-            sets = db.list_sensor_sets()
             self.cached_sets = sets
-            for s in sets:
-                self.evaluate_device(s, force_log=force_log)
-            self.refresh_log_caches()
+        for s in sets:
+            self.evaluate_device(s, force_log=force_log)
+        self.refresh_log_caches()
 
     def update_set_in_cache(self, updated_set):
         """Update cached set position in memory immediately without re-querying sensor tables."""

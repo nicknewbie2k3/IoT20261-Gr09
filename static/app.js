@@ -2,6 +2,7 @@ const state = {
   activeDeviceId: null,
   settingsLoadedFor: null,
   sliderDragging: false,
+  savingAuto: false,
   limitsDirty: false,
   latestSnapshot: null,
   latestHistory: null,
@@ -391,9 +392,11 @@ function renderSnapshot(snapshot, unackAlerts) {
   }
 
   // Auto Mode & Single Relay (Add Water) Circles
-  setCircle("btn-auto-toggle", Boolean(settings.auto_control_enabled));
-  const relay = snapshot.add_water_relay || { active: false };
-  setCircle("ind-add-water", Boolean(relay.active) && !isPaused);
+  if (!state.savingAuto) {
+    setCircle("btn-auto-toggle", Boolean(settings.auto_control_enabled));
+    const relay = snapshot.add_water_relay || { active: false };
+    setCircle("ind-add-water", Boolean(relay.active) && !isPaused);
+  }
 
   // Sync sliders when user isn't dragging
   if (!state.sliderDragging) {
@@ -697,15 +700,28 @@ function wireEvents() {
   bindSlider("water_target_slider", "val-water", "%");
 
   $("btn-auto-toggle").addEventListener("click", async () => {
-    if (!state.latestSnapshot) return;
+    if (!state.latestSnapshot || state.savingAuto) return;
+    const btn = $("btn-auto-toggle");
     const next = !state.latestSnapshot.settings.auto_control_enabled;
+    state.savingAuto = true;
+    btn.disabled = true;
     setCircle("btn-auto-toggle", next);
-    await fetch("/api/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ device_id: state.activeDeviceId, auto_control_enabled: next }),
-    });
-    await fetchAll();
+    if (!next) setCircle("ind-add-water", false);
+
+    try {
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device_id: state.activeDeviceId, auto_control_enabled: next }),
+      }).then((r) => r.json());
+      if (res.ok && res.snapshot) {
+        state.savingAuto = false;
+        renderSnapshot(res.snapshot, null);
+      }
+    } finally {
+      state.savingAuto = false;
+      btn.disabled = false;
+    }
   });
 
   // Grid interactions

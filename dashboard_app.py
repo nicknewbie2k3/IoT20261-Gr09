@@ -100,7 +100,7 @@ def api_settings():
         payload = request.get_json(force=True) or {}
         dev_id = engine.resolve_device_id(payload.get("device_id") or req_dev)
         updated = db.update_settings(payload, device_id=dev_id)
-        snapshot = engine.evaluate_single(dev_id, force_log=True)
+        snapshot = engine.apply_settings_in_cache(dev_id, updated)
         return jsonify({"ok": True, "settings": updated, "snapshot": snapshot})
     except ValueError as ve:
         return jsonify({"ok": False, "error": str(ve)}), 400
