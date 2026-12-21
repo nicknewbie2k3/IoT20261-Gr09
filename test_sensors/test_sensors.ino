@@ -10,7 +10,7 @@ const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
 // Mosquitto chạy trên máy tính. Đổi IP nếu địa chỉ LAN của máy tính thay đổi.
 const char* MQTT_BROKER = "YOUR_IP";
 constexpr uint16_t MQTT_PORT = 1883;
-const char* MQTT_TOPIC = "topic";
+const char* MQTT_TOPIC = "lab/group9/sensors";
 
 // Chân cảm biến
 constexpr uint8_t DHT_PIN = 4;
