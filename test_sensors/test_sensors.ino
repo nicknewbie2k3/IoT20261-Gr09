@@ -8,13 +8,14 @@ const char* WIFI_SSID = "YOUR_WIFI_SSID";
 const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
 
 // Mosquitto chạy trên máy tính. Đổi IP nếu địa chỉ LAN của máy tính thay đổi.
-const char* MQTT_BROKER = "YOUR_WIFI_IPADDRESS";
+const char* MQTT_BROKER = "YOUR_IP";
 constexpr uint16_t MQTT_PORT = 1883;
+const char* MQTT_TOPIC = "topic";
 
 // Chân cảm biến
 constexpr uint8_t DHT_PIN = 4;
 constexpr uint8_t WATER_PIN = 1;  // GPIO1 = ADC1_CH0 trên ESP32-S3
-constexpr uint8_t SOIL_PIN = 2;   // GPIO2 = ADC1_CH1 trên ESP32-S3
+constexpr uint8_t SOIL_PIN = 5;  // GPIO5 = ADC1_CH4
 #define DHT_TYPE DHT11
 
 // DHT11 đọc ổn định hơn với khoảng cách 2 giây.
@@ -26,11 +27,6 @@ WebServer server(80);
 WiFiClient wifiClient;
 PubSubClient mqttClient(wifiClient);
 
-// Tự động lấy địa chỉ MAC làm device_id duy nhất cho mỗi bo mạch ESP32.
-String deviceId = "";
-String mqttTopic = "";
-String mqttClientId = "";
-
 float temperatureC = NAN;
 float humidity = NAN;
 int waterRaw = 0;
@@ -40,8 +36,7 @@ unsigned long lastMqttAttemptMs = 0;
 
 String jsonData() {
   String json = "{";
-  json += "\"device_id\":\"" + deviceId + "\"";
-  json += ",\"temperature_c\":";
+  json += "\"temperature_c\":";
   json += isnan(temperatureC) ? "null" : String(temperatureC, 1);
   json += ",\"humidity_percent\":";
   json += isnan(humidity) ? "null" : String(humidity, 1);
@@ -52,15 +47,15 @@ String jsonData() {
 }
 
 void publishSensorData() {
+  // Backend hiện tại chuyển hai trường DHT sang float, vì vậy chỉ publish
+  // khi DHT11 trả về số hợp lệ (không gửi null cho backend).
   if (!mqttClient.connected() || isnan(temperatureC) || isnan(humidity)) {
     return;
   }
 
   String payload = jsonData();
-  if (mqttClient.publish(mqttTopic.c_str(), payload.c_str())) {
-    Serial.print("MQTT published [");
-    Serial.print(mqttTopic);
-    Serial.print("]: ");
+  if (mqttClient.publish(MQTT_TOPIC, payload.c_str())) {
+    Serial.print("MQTT published: ");
     Serial.println(payload);
   } else {
     Serial.println("MQTT publish failed");
@@ -73,6 +68,7 @@ void readSensors() {
   waterRaw = analogRead(WATER_PIN);
   soilRaw = analogRead(SOIL_PIN);
 
+  // JSON trên Serial; khi DHT lỗi, giá trị lỗi được biểu diễn bằng null.
   Serial.println(jsonData());
   publishSensorData();
 }
@@ -129,10 +125,9 @@ void connectMqttIfNeeded() {
   Serial.print(":");
   Serial.println(MQTT_PORT);
 
-  if (mqttClient.connect(mqttClientId.c_str())) {
-    Serial.print("MQTT connected as ");
-    Serial.println(mqttClientId);
-    publishSensorData();
+  if (mqttClient.connect("ESP32S3_Group9_Sensors")) {
+    Serial.println("MQTT connected");
+    publishSensorData();  // Gửi mẫu mới nhất sau khi kết nối lại.
   } else {
     Serial.print("MQTT connection failed, state=");
     Serial.println(mqttClient.state());
@@ -149,14 +144,6 @@ void setup() {
   analogSetPinAttenuation(SOIL_PIN, ADC_11db);
 
   WiFi.mode(WIFI_STA);
-  deviceId = WiFi.macAddress();
-  deviceId.replace(":", "");
-  mqttTopic = "lab/group9/devices/" + deviceId + "/sensors";
-  mqttClientId = "ESP32_" + deviceId;
-
-  Serial.print("Device ID: ");
-  Serial.println(deviceId);
-
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   Serial.print("Connecting to Wi-Fi");
   unsigned long startMs = millis();
@@ -178,7 +165,7 @@ void setup() {
     server.begin();
 
     mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
-    mqttClient.setBufferSize(320);
+    mqttClient.setBufferSize(256);
   } else {
     Serial.println("Wi-Fi unavailable; JSON remains available in Serial Monitor.");
   }
