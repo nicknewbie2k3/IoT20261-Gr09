@@ -11,21 +11,40 @@
 </head>
 <body>
   <main class="canvas">
-    <!-- Minimal Header -->
     <header class="header">
       <div class="title-wrap">
+        <svg viewBox="0 0 32 32" width="34" height="34" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="var(--blue)"/>
+          <path d="M5 17h5l4-10 5 18 3-8h5" stroke="white" stroke-width="2.4" stroke-linejoin="round" fill="none"/>
+        </svg>
         <h1>IoT Controller</h1>
-        <select id="set-selector" class="set-select" aria-label="Active sensor set">
-          <option value="default">0a</option>
-        </select>
-        <span class="live-dot online" id="db-dot" title="Layerbase Live DB"></span>
+        <label class="device-switch">
+          <span class="live-dot online" id="db-dot" title="Layerbase Live DB"></span>
+          <span>Device</span>
+          <select id="set-selector" class="set-select" aria-label="Active sensor set">
+            <option value="default">0a</option>
+          </select>
+        </label>
       </div>
-      <nav class="nav" role="tablist">
-        <button class="nav-btn active" data-tab="grid" type="button">Grid<span id="tab-unassigned-count" class="nav-badge warn hidden">0</span></button>
-        <button class="nav-btn" data-tab="control" type="button">Control</button>
-        <button class="nav-btn" data-tab="trends" type="button">Trends</button>
-        <button class="nav-btn" data-tab="logs" type="button">Logs<span id="tab-alert-count" class="nav-badge hidden">0</span></button>
-        <button class="nav-btn" data-tab="limits" type="button">Limits</button>
+      <nav class="nav" aria-label="Dashboard">
+        <button class="nav-btn active" data-tab="grid" type="button" aria-current="page">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Grid<span id="tab-unassigned-count" class="nav-badge warn hidden">0</span>
+        </button>
+        <button class="nav-btn" data-tab="control" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z"/></svg>Control
+        </button>
+        <button class="nav-btn" data-tab="trends" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M6 15l5-6 4 3 6-8"/></svg>Trends
+        </button>
+        <button class="nav-btn" data-tab="logs" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h4"/></svg>Logs<span id="tab-alert-count" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-btn" data-tab="limits" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M20 4v16M8 12h8M10 9l-3 3 3 3m4-6 3 3-3 3"/></svg>Limits
+        </button>
+        <button class="nav-btn" data-tab="presets" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"/></svg>Presets
+        </button>
       </nav>
     </header>
 
@@ -42,6 +61,7 @@
 
     <!-- TAB 1: SENSOR GRID MAP (Default Landing View — 3x3: 0-2, a-c) -->
     <section id="tab-grid" class="view active">
+      <div class="page-title"><h2>Device grid</h2><p>Select a board to view its sensors and controls.</p></div>
       <div id="unassigned-strip" class="sub-card hidden">
         <div class="sub-head">
           <h2>Unassigned ESP32 Boards</h2>
@@ -60,8 +80,70 @@
       </div>
     </section>
 
+    <section id="tab-presets" class="view">
+      <fieldset id="preset-tools">
+        <div class="preset-bar">
+          <div class="page-title">
+            <h2>Presets</h2>
+            <p>Save targets and limits to reuse across devices.</p>
+          </div>
+          <div class="preset-actions">
+            <button class="btn-outline" id="preset-import">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg>Import JSON
+            </button>
+            <input type="file" id="preset-file" accept=".json,application/json" hidden />
+            <button class="btn-blue" id="preset-create">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New preset
+            </button>
+          </div>
+        </div>
+        <div id="preset-status" role="status"></div>
+        <div class="preset-layout">
+          <aside class="preset-card library">
+            <h3>Saved presets <span id="preset-count">0</span></h3>
+            <div id="preset-list"></div>
+            <p id="preset-empty" hidden>No presets yet. Use New preset to save the current device settings or import a JSON file.</p>
+          </aside>
+          <article class="preset-card" id="preset-preview">
+            <div class="preset-bar">
+              <h3 id="preset-title">Device settings</h3>
+              <div class="preset-actions" id="preset-files" hidden>
+                <button id="preset-export" class="btn-outline">Export JSON</button>
+                <button id="preset-delete" class="btn-outline">Delete</button>
+              </div>
+            </div>
+            <div class="preset-table">
+              <table aria-labelledby="preset-title">
+                <thead><tr><th>Sensor</th><th>Target</th><th>Min</th><th>Max</th><th title="Tolerance">± Tol</th></tr></thead>
+                <tbody id="preset-values"></tbody>
+              </table>
+            </div>
+            <p id="preset-note"></p>
+            <div class="preset-actions" id="preset-controls" hidden>
+              <button class="btn-outline" id="preset-save">Save device settings to preset</button>
+              <button class="btn-blue" id="preset-apply">Apply to device</button>
+            </div>
+          </article>
+        </div>
+      </fieldset>
+      <dialog id="preset-dialog" aria-labelledby="preset-heading">
+        <form method="dialog">
+          <h3 id="preset-heading"></h3>
+          <p id="preset-question"></p>
+          <label id="preset-label">Preset name
+            <input id="preset-name" maxlength="100" required placeholder="e.g. Greenhouse" />
+          </label>
+          <div class="preset-actions">
+            <button class="btn-outline" type="button" id="preset-cancel">Cancel</button>
+            <button class="btn-blue" value="ok" id="preset-submit">Create</button>
+          </div>
+        </form>
+      </dialog>
+    </section>
+
     <!-- TAB 2: MAIN CONTROLLER (Speedtest SVG Gauges + Minimal Sliders + 2 Circle Buttons) -->
     <section id="tab-control" class="view">
+      <div class="page-title"><h2>Device control</h2></div>
       <div class="gauges-grid" id="gauges-grid">
         <div class="gauge-card" id="card-temp">
           <div class="gauge-title">Temperature</div>
@@ -172,6 +254,7 @@
 
     <!-- TAB 3: TRENDS -->
     <section id="tab-trends" class="view">
+      <div class="page-title"><h2>Sensor trends</h2></div>
       <div class="charts-grid" id="charts-grid">
         <div class="chart-card">
           <div class="chart-head"><span>Temperature (°C)</span></div>
