@@ -20,6 +20,9 @@ def load_config(config_path="config.txt"):
 
     config["DATABASE_URL"] = os.environ.get("DATABASE_URL") or config.get("DATABASE_URL")
     config["MQTT_BROKER"] = os.environ.get("MQTT_BROKER") or config.get("MQTT_BROKER", "localhost")
+    config["MQTT_PORT"] = int(os.environ.get("MQTT_PORT") or config.get("MQTT_PORT", "1883"))
+    config["MQTT_USERNAME"] = os.environ.get("MQTT_USERNAME") or config.get("MQTT_USERNAME", "")
+    config["MQTT_PASSWORD"] = os.environ.get("MQTT_PASSWORD") or config.get("MQTT_PASSWORD", "")
     config["MQTT_TOPIC"] = os.environ.get("MQTT_TOPIC") or config.get("MQTT_TOPIC", "lab/group9/sensors")
     config["MQTT_DEVICES_TOPIC"] = os.environ.get("MQTT_DEVICES_TOPIC") or config.get(
         "MQTT_DEVICES_TOPIC", "lab/group9/devices/+/sensors"
@@ -27,7 +30,19 @@ def load_config(config_path="config.txt"):
     config["MQTT_CONTROL_TOPIC"] = os.environ.get("MQTT_CONTROL_TOPIC") or config.get(
         "MQTT_CONTROL_TOPIC", "lab/group9/control"
     )
+    config["DASHBOARD_HOST"] = os.environ.get("DASHBOARD_HOST") or config.get("DASHBOARD_HOST", "127.0.0.1")
+    config["DASHBOARD_PORT"] = int(os.environ.get("DASHBOARD_PORT") or config.get("DASHBOARD_PORT", "5000"))
     return config
+
+
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def sanitize_device_id(device_id):
+    dev_id = str(device_id or "").strip()
+    if not DEVICE_ID_RE.fullmatch(dev_id):
+        raise ValueError("Invalid device_id format (allowed: 1-32 letters, digits, '_' or '-').")
+    return dev_id
 
 
 CONFIG = load_config()
@@ -321,10 +336,8 @@ def discover_new_devices():
 
 
 def register_device(device_id):
-    """Ensure a device_id exists in sensor_sets (initially unassigned) and control_settings."""
-    dev_id = str(device_id).strip()
-    if not dev_id:
-        raise ValueError("device_id cannot be empty.")
+    """Ensure a validated device_id exists in sensor_sets (initially unassigned) and control_settings."""
+    dev_id = sanitize_device_id(device_id)
     with get_db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
@@ -366,9 +379,7 @@ def list_sensor_sets():
 
 def assign_set_position(device_id, grid_row, grid_col):
     """Assign an ESP32 device_id to a grid position (e.g., row=0, col='a' -> '0a')."""
-    dev_id = str(device_id).strip()
-    if not dev_id:
-        raise ValueError("device_id is required.")
+    dev_id = sanitize_device_id(device_id)
 
     try:
         row_num = int(grid_row)

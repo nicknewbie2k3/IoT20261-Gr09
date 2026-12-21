@@ -6,22 +6,39 @@ import db
 
 CONFIG = db.CONFIG
 MQTT_BROKER = CONFIG["MQTT_BROKER"]
+MQTT_PORT = CONFIG["MQTT_PORT"]
+MQTT_USERNAME = CONFIG["MQTT_USERNAME"]
+MQTT_PASSWORD = CONFIG["MQTT_PASSWORD"]
 MQTT_LEGACY_TOPIC = CONFIG["MQTT_TOPIC"]
 MQTT_DEVICES_TOPIC = CONFIG["MQTT_DEVICES_TOPIC"]
 
+# Basic per-device write rate limit (seconds between inserts) to prevent DB flooding
+MIN_WRITE_INTERVAL_SEC = 1.0
+_last_write_by_device = {}
+
 
 def extract_device_id(topic, data):
-    """Resolve unique ESP32 device_id from JSON payload or MQTT topic lab/group9/devices/<id>/sensors."""
+    """Resolve and validate unique ESP32 device_id from JSON payload or MQTT topic."""
+    raw_id = None
     if isinstance(data, dict) and data.get("device_id"):
-        return str(data["device_id"]).strip()
-    parts = topic.strip("/").split("/")
-    if len(parts) >= 4 and parts[-1] == "sensors" and parts[-3] == "devices":
-        return parts[-2].strip()
-    return db.DEFAULT_DEVICE_ID
+        raw_id = str(data["device_id"]).strip()
+    else:
+        parts = topic.strip("/").split("/")
+        if len(parts) >= 4 and parts[-1] == "sensors" and parts[-3] == "devices":
+            raw_id = parts[-2].strip()
+    if not raw_id:
+        return db.DEFAULT_DEVICE_ID
+    return db.sanitize_device_id(raw_id)
 
 
 def save_to_layerbase(device_id, temp, humidity, water_raw, soil_raw=None):
     """Inserts per-device sensor data into Layerbase without row trimming."""
+    now = time.monotonic()
+    last = _last_write_by_device.get(device_id, 0.0)
+    if now - last < MIN_WRITE_INTERVAL_SEC:
+        return
+    _last_write_by_device[device_id] = now
+
     try:
         db.register_device(device_id)
         with db.get_db_connection() as conn:
@@ -50,7 +67,7 @@ def save_to_layerbase(device_id, temp, humidity, water_raw, soil_raw=None):
 
 
 def on_message(client, userdata, msg):
-    payload_str = msg.payload.decode("utf-8")
+    payload_str = msg.payload.decode("utf-8", errors="replace")
     print(f"Received [{msg.topic}]: {payload_str}")
 
     try:
@@ -63,7 +80,7 @@ def on_message(client, userdata, msg):
 
         save_to_layerbase(device_id, temp, humidity, water_raw, soil_raw)
     except Exception as e:
-        print(f"Failed to parse or save payload: {e}")
+        print(f"Rejected or failed payload: {e}")
 
 
 if __name__ == "__main__":
@@ -71,9 +88,11 @@ if __name__ == "__main__":
 
     client = mqtt.Client()
     client.on_message = on_message
+    if MQTT_USERNAME:
+        client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD or None)
 
-    print(f"Connecting to MQTT broker at {MQTT_BROKER}...")
-    client.connect(MQTT_BROKER, 1883, 60)
+    print(f"Connecting to MQTT broker at {MQTT_BROKER}:{MQTT_PORT}...")
+    client.connect(MQTT_BROKER, MQTT_PORT, 60)
     client.subscribe(MQTT_DEVICES_TOPIC)
     client.subscribe(MQTT_LEGACY_TOPIC)
     print(f"Subscribed to '{MQTT_DEVICES_TOPIC}' and legacy '{MQTT_LEGACY_TOPIC}'")

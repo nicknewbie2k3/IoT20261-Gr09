@@ -1,0 +1,15 @@
+# Copy this file to config.txt and fill in your real credentials.
+# config.txt is listed in .gitignore so secrets are never committed to Git.
+
+DATABASE_URL=postgresql://USER:PASSWORD@HOST/DBNAME?sslmode=require
+
+MQTT_BROKER=localhost
+MQTT_PORT=1883
+MQTT_USERNAME=
+MQTT_PASSWORD=
+MQTT_TOPIC=lab/group9/sensors
+MQTT_DEVICES_TOPIC=lab/group9/devices/+/sensors
+MQTT_CONTROL_TOPIC=lab/group9/control
+
+DASHBOARD_HOST=127.0.0.1
+DASHBOARD_PORT=5000

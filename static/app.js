@@ -18,6 +18,13 @@ const GRID_COLS = ["a", "b", "c"];
 
 const $ = (id) => document.getElementById(id);
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const esc = (v) =>
+  String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 
 const SLIDER_COLORS = {
   temp_target_slider: "#f59e0b",
@@ -107,7 +114,7 @@ function renderSetsUI(sets, unassigned) {
   sel.innerHTML = state.sets
     .map((s) => {
       const label = s.position_name ? s.position_name : `Unassigned (${s.device_id.slice(-4)})`;
-      return `<option value="${s.device_id}">${label}</option>`;
+      return `<option value="${esc(s.device_id)}">${esc(label)}</option>`;
     })
     .join("");
   if (state.sets.some((s) => s.device_id === prevVal)) {
@@ -133,8 +140,8 @@ function renderSetsUI(sets, unassigned) {
         const preview = u.temperature != null ? `${u.temperature}°C · ${u.soil_moisture ?? "--"}% dirt` : "Waiting for data";
         return `
           <div class="unassigned-row">
-            <div><strong>${u.device_id}</strong> <span style="color:#64748b">· ${preview}</span></div>
-            <button class="btn-blue" type="button" data-assign-dev="${u.device_id}">Assign Position</button>
+            <div><strong>${esc(u.device_id)}</strong> <span style="color:#64748b">· ${esc(preview)}</span></div>
+            <button class="btn-blue" type="button" data-assign-dev="${esc(u.device_id)}">Assign Position</button>
           </div>
         `;
       })
@@ -162,15 +169,15 @@ function renderSetsUI(sets, unassigned) {
       ? (s.last_seen_text ? `${s.last_seen_text} ago` : "Paused")
       : (s.add_water_active ? "Add Water ON" : "OK");
     return `
-      <div class="grid-cell occupied state-${gState} ${isSel ? "selected" : ""}" data-select-dev="${s.device_id}">
+      <div class="grid-cell occupied state-${esc(gState)} ${isSel ? "selected" : ""}" data-select-dev="${esc(s.device_id)}">
         <div class="cell-top">
-          <span class="cell-pos">${pos}</span>
-          <span class="cell-status">${stateLabel}</span>
+          <span class="cell-pos">${esc(pos)}</span>
+          <span class="cell-status">${esc(stateLabel)}</span>
         </div>
-        <div class="cell-stats">${stats}</div>
+        <div class="cell-stats">${esc(stats)}</div>
         <div class="cell-foot">
-          <span>${footText}</span>
-          <button class="cell-move-btn" type="button" data-move-dev="${s.device_id}">Move</button>
+          <span>${esc(footText)}</span>
+          <button class="cell-move-btn" type="button" data-move-dev="${esc(s.device_id)}">Move</button>
         </div>
       </div>
     `;
@@ -536,10 +543,10 @@ function renderActionLogs(rows) {
     .map((r) => {
       const cls = r.action === "HOLD" ? "ok" : "active";
       return `<tr>
-        <td style="white-space:nowrap">${r.created_at.slice(11, 19)}</td>
-        <td>${r.actuator.replace("_", " ")}</td>
-        <td><span class="tag ${cls}">${r.action} ${r.intensity_percent}%</span></td>
-        <td style="white-space:nowrap">${r.current_value} → ${r.target_value}</td>
+        <td style="white-space:nowrap">${esc(r.created_at.slice(11, 19))}</td>
+        <td>${esc(r.actuator.replace("_", " "))}</td>
+        <td><span class="tag ${cls}">${esc(r.action)} ${esc(r.intensity_percent)}%</span></td>
+        <td style="white-space:nowrap">${esc(r.current_value)} → ${esc(r.target_value)}</td>
       </tr>`;
     })
     .join("");
@@ -554,11 +561,11 @@ function renderAlertLogs(rows) {
   tbody.innerHTML = rows
     .map((r) => {
       const cls = r.severity === "CRITICAL" ? "crit" : r.severity === "WARNING" ? "warn" : "ok";
-      const ack = r.acknowledged ? "Acked" : `<button class="btn-outline" data-ack-id="${r.id}" type="button">Ack</button>`;
+      const ack = r.acknowledged ? "Acked" : `<button class="btn-outline" data-ack-id="${esc(r.id)}" type="button">Ack</button>`;
       return `<tr>
-        <td style="white-space:nowrap">${r.created_at.slice(11, 19)}</td>
-        <td><span class="tag ${cls}">${r.severity}</span></td>
-        <td>${r.message}</td>
+        <td style="white-space:nowrap">${esc(r.created_at.slice(11, 19))}</td>
+        <td><span class="tag ${cls}">${esc(r.severity)}</span></td>
+        <td>${esc(r.message)}</td>
         <td>${ack}</td>
       </tr>`;
     })
