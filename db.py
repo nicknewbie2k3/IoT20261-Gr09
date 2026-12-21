@@ -4,7 +4,7 @@ import threading
 from contextlib import contextmanager
 import psycopg2
 from psycopg2 import pool
-from psycopg2.extras import RealDictCursor
+from psycopg2.extras import Json, RealDictCursor
 
 
 def load_config(config_path="config.txt"):
@@ -263,6 +263,14 @@ def init_control_tables():
                 "ALTER TABLE alert_logs ADD COLUMN IF NOT EXISTS device_id VARCHAR(64) NOT NULL DEFAULT 'default';"
             )
 
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS control_presets (
+                    id SERIAL PRIMARY KEY,
+                    name VARCHAR(100) UNIQUE NOT NULL,
+                    settings JSONB NOT NULL
+                )
+            """)
+
             # 5. Seed existing 'default' board into sensor_sets as position '0a' if sensor_sets is empty
             cur.execute("SELECT COUNT(*) FROM sensor_sets;")
             if cur.fetchone()[0] == 0:
@@ -428,6 +436,39 @@ def unassign_set_position(device_id):
                 (str(device_id).strip(),),
             )
             return _serialize_row(cur.fetchone())
+
+
+def list_presets():
+    with get_db_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SELECT id, name, settings FROM control_presets ORDER BY name")
+        return cur.fetchall()
+
+
+def get_preset(preset_id):
+    with get_db_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SELECT id, name, settings FROM control_presets WHERE id = %s", (preset_id,))
+        return cur.fetchone()
+
+
+def save_preset(name, settings, preset_id=None):
+    with get_db_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        if preset_id is None:
+            cur.execute("""
+                INSERT INTO control_presets (name, settings) VALUES (%s, %s)
+                ON CONFLICT (name) DO NOTHING RETURNING id, name, settings
+            """, (name, Json(settings)))
+        else:
+            cur.execute("""
+                UPDATE control_presets SET settings = %s WHERE id = %s
+                RETURNING id, name, settings
+            """, (Json(settings), preset_id))
+        return cur.fetchone()
+
+
+def delete_preset(preset_id):
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM control_presets WHERE id = %s", (preset_id,))
+        return cur.rowcount
 
 
 def get_settings(device_id=DEFAULT_DEVICE_ID):
