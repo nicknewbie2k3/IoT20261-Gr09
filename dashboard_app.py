@@ -1,3 +1,4 @@
+import math
 import os
 from flask import Flask, jsonify, render_template, request
 
@@ -119,6 +120,102 @@ def api_settings():
     except Exception as exc:
         app.logger.exception("Error in /api/settings: %s", exc)
         return jsonify({"ok": False, "error": "Internal server error."}), 500
+
+
+PRESET_FIELDS = {
+    f"{sensor}_{field}"
+    for sensor in ("temp", "humidity", "soil", "water")
+    for field in ("target", "min", "max", "tolerance")
+}
+
+
+def validate_preset(values):
+    if not isinstance(values, dict) or set(values) != PRESET_FIELDS:
+        raise ValueError("Expected only targets, limits and tolerances for all four sensors.")
+    for key, value in values.items():
+        if type(value) not in (int, float) or abs(value) > 1e308 or not math.isfinite(value):
+            raise ValueError(f"Invalid number for {key}.")
+        if key.endswith("_tolerance") and value < 0:
+            raise ValueError(f"{key} cannot be negative.")
+        if not key.startswith("temp_") and not 0 <= value <= 100:
+            raise ValueError(f"{key} must be between 0 and 100%.")
+        if key.startswith("soil_") and not float(value).is_integer():
+            raise ValueError(f"{key} must be a whole percentage.")
+    for sensor in ("temp", "humidity", "soil", "water"):
+        if values[f"{sensor}_min"] >= values[f"{sensor}_max"]:
+            raise ValueError(f"{sensor} minimum must be below maximum.")
+    if not 15 <= values["temp_target"] <= 40 or not 20 <= values["humidity_target"] <= 95:
+        raise ValueError("Targets must fit the control sliders (15–40 °C and 20–95% humidity).")
+    return values
+
+
+def capture_preset(settings):
+    scale = settings["water_sensor_max"]
+    return validate_preset({
+        key: round(settings[key] * 100 / scale, 8) if key.startswith("water_") else settings[key]
+        for key in PRESET_FIELDS
+    })
+
+
+def preset_for_device(values, scale):
+    return {
+        key: math.floor(value * scale / 100 + 0.5) if key.startswith("water_") else value
+        for key, value in validate_preset(values).items()
+    }
+
+
+@app.get("/api/presets")
+def api_presets():
+    return jsonify(ok=True, data=db.list_presets())
+
+
+@app.post("/api/presets")
+@app.put("/api/presets/<int:preset_id>")
+@app.delete("/api/presets/<int:preset_id>")
+@app.post("/api/presets/<int:preset_id>/apply")
+def api_change_preset(preset_id=None):
+    missing = (jsonify(ok=False, error="Preset no longer exists."), 404)
+    try:
+        if request.method == "DELETE":
+            return jsonify(ok=True) if db.delete_preset(preset_id) else missing
+
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            raise ValueError("Expected a JSON object.")
+        if preset_id is not None:
+            preset = db.get_preset(preset_id)
+            if not preset:
+                return missing
+            if "preview" in body and preset["settings"] != body["preview"]:
+                return jsonify(ok=False, error="Preset changed. Reopen Presets to review it."), 409
+        name = body.get("name")
+        if preset_id is None:
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100 or "\x00" in name:
+                raise ValueError("Enter a preset name of 1–100 characters.")
+            name = name.strip()
+
+        if preset_id is None and "settings" in body:
+            values = validate_preset(body["settings"])
+        else:
+            device_id = body.get("device_id")
+            if not any(s["device_id"] == device_id for s in db.list_sensor_sets()):
+                raise ValueError("Select an existing device.")
+            settings = db.get_settings(device_id)
+            if preset_id is not None and request.method == "POST":
+                changes = preset_for_device(preset["settings"], settings["water_sensor_max"])
+                updated = db.update_settings(changes, device_id=device_id)
+                snapshot = engine.apply_settings_in_cache(device_id, updated)
+                return jsonify(ok=True, snapshot=snapshot)
+            values = capture_preset(settings)
+
+        saved = db.save_preset(name, values, preset_id)
+        if saved:
+            return jsonify(ok=True, data=saved), 201 if preset_id is None else 200
+        if preset_id is None:
+            return jsonify(ok=False, error="Name already exists. Choose a different name."), 409
+        return missing
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
 
 
 @app.route("/api/logs/actions", methods=["GET"])

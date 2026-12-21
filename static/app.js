@@ -97,7 +97,12 @@ function updateBannersVisibility() {
 
 function switchTab(tabName) {
   state.activeTab = tabName;
-  document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  if (tabName === "presets") runPreset("load");
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tabName);
+    if (b.dataset.tab === tabName) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `tab-${tabName}`));
   updateBannersVisibility();
   if (tabName === "trends" && state.latestHistory && state.latestSnapshot) {
@@ -320,6 +325,7 @@ async function confirmAssignPosition() {
 
 function renderSnapshot(snapshot, unackAlerts) {
   state.latestSnapshot = snapshot;
+  if (state.activeTab === "presets") previewPreset();
   const { settings, analysis, sensor_health, set_info } = snapshot;
   const health = sensor_health || { display_paused: false };
   const isPaused = Boolean(health.display_paused);
@@ -679,7 +685,191 @@ async function saveLimits(e) {
   await fetchAll();
 }
 
+let presets = [];
+let selectedId = null;
+const selectedPreset = () => presets.find(p => p.id === selectedId);
+
+function previewPreset() {
+  const preset = selectedPreset();
+  const snapshot = state.latestSnapshot;
+  const current = snapshot && snapshot.device_id === state.activeDeviceId ? snapshot.settings : null;
+  const device = current && (snapshot.set_info?.position_name || snapshot.device_id);
+  $("preset-controls").hidden = $("preset-files").hidden = !preset;
+  $("preset-title").textContent = preset?.name || (device ? "Device " + device + " settings" : "Device settings");
+  $("preset-apply").textContent = device ? "Apply to " + device : "Apply to device";
+  $("preset-note").textContent = preset
+    ? "Blue values differ from the device. Water is shown as a percentage of its calibrated maximum."
+    : "New presets use these saved values. Calibration and automatic control stay with the device.";
+  const table = $("preset-values");
+  table.replaceChildren();
+  const values = preset?.settings || current;
+  if (!values) return;
+  for (const [sensor, label] of Object.entries({
+    temp: "Temperature", humidity: "Humidity", soil: "Soil moisture", water: "Water level",
+  })) {
+    const row = table.insertRow();
+    row.className = sensor;
+    row.insertCell().textContent = label;
+    for (const field of ["target", "min", "max", "tolerance"]) {
+      const key = sensor + "_" + field;
+      const water = sensor === "water";
+      const value = water && !preset ? values[key] * 100 / current.water_sensor_max : values[key];
+      const unit = sensor === "temp" ? "°C" : "%";
+      const cell = row.insertCell();
+      cell.textContent = Number(value.toFixed(3)) + unit;
+      if (!current || !preset) continue;
+      const raw = water ? Math.round(value * current.water_sensor_max / 100) : value;
+      cell.classList.toggle("changed", raw !== current[key]);
+      const previous = water ? current[key] * 100 / current.water_sensor_max : current[key];
+      cell.title = "Device: " + Number(previous.toFixed(3)) + unit;
+    }
+  }
+}
+
+function presetDialog(title, message, action, name) {
+  const dialog = $("preset-dialog");
+  const input = $("preset-name");
+  $("preset-heading").textContent = title;
+  $("preset-question").textContent = message;
+  $("preset-submit").textContent = action;
+  $("preset-submit").classList.toggle("danger", action === "Delete");
+  $("preset-label").hidden = input.disabled = name === undefined;
+  input.value = name ?? "";
+  dialog.returnValue = "";
+  dialog.showModal();
+  if (!input.disabled) input.select();
+  else $("preset-cancel").focus();
+  return new Promise(resolve => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true });
+  });
+}
+
+async function presetRequest(path = "", method = "GET", data) {
+  const response = await fetch("/api/presets" + path, {
+    method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  });
+  if (!response.headers.get("content-type")?.includes("application/json")) {
+    throw new Error("Preset service unavailable. Check the dashboard server.");
+  }
+  const result = await response.json();
+  if (!result.ok) throw new Error(result.error);
+  return result;
+}
+
+function showPresets(id) {
+  selectedId = presets.find(p => p.id === id)?.id ?? presets[0]?.id ?? null;
+  $("preset-count").textContent = presets.length;
+  $("preset-empty").hidden = presets.length > 0;
+  $("preset-list").replaceChildren(...presets.map(p => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = p.name;
+    button.setAttribute("aria-pressed", p.id === selectedId);
+    button.addEventListener("click", () => {
+      selectedId = p.id;
+      for (const item of $("preset-list").querySelectorAll("[aria-pressed]")) {
+        item.setAttribute("aria-pressed", item === button);
+      }
+      $("preset-status").textContent = "";
+      previewPreset();
+    });
+    return button;
+  }));
+  previewPreset();
+}
+
+async function runPreset(action) {
+  const tools = $("preset-tools");
+  if (tools.disabled) return;
+  const preset = selectedPreset();
+  const status = $("preset-status");
+  const device_id = state.activeDeviceId;
+  const label = state.latestSnapshot?.set_info?.position_name || device_id;
+  status.classList.remove("error");
+  status.textContent = "";
+  tools.disabled = true;
+  try {
+    if (action === "load") {
+      presets = (await presetRequest()).data;
+      showPresets(preset?.id);
+      return;
+    }
+    if (["create", "save", "apply"].includes(action)) {
+      if (!device_id || state.latestSnapshot?.device_id !== device_id || state.sliderDragging || state.savingAuto) {
+        throw new Error("Wait for device settings to finish loading or saving.");
+      }
+      if (state.limitsDirty) throw new Error("Save your changes in Limits first.");
+    }
+    if (action === "export") {
+      const { name, settings } = preset;
+      const file = new Blob([JSON.stringify({ name, settings }, null, 2)], { type: "application/json" });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(file);
+      link.download = name + ".json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      return;
+    }
+    if (action === "delete") {
+      if (!await presetDialog("Delete preset?", 'Remove "' + preset.name + '" from the shared library? Device settings will stay unchanged.', "Delete")) return;
+      await presetRequest("/" + preset.id, "DELETE");
+      presets = presets.filter(p => p.id !== preset.id);
+      showPresets(selectedId);
+      status.textContent = 'Deleted preset "' + preset.name + '".';
+      return;
+    }
+    if (action === "apply") {
+      if (!await presetDialog("Apply preset?", 'Replace targets and limits on ' + label + ' with "' + preset.name + '"?', "Apply")) return;
+      const result = await presetRequest("/" + preset.id + "/apply", "POST", { device_id, preview: preset.settings });
+      if (device_id === state.activeDeviceId) renderSnapshot(result.snapshot, null);
+      status.textContent = "Applied " + preset.name + " to " + label + ".";
+      return;
+    }
+
+    let data = { device_id };
+    if (action === "import") {
+      const file = $("preset-file").files[0];
+      if (!file || file.size > 65536) throw new Error("Select a JSON file up to 64 KB.");
+      const content = JSON.parse(await file.text());
+      if (!content?.settings || typeof content.name !== "string") throw new Error("Expected a preset name and settings.");
+      if (!await presetDialog("Import preset", "Add this file to the shared library without changing device settings.", "Import", content.name)) return;
+      data = { name: $("preset-name").value.trim(), settings: content.settings };
+    } else if (action === "create") {
+      if (!await presetDialog("New preset", "Save the current targets and limits from device " + label + ".", "Create", "")) return;
+      data.name = $("preset-name").value.trim();
+    } else if (!await presetDialog("Update preset?", 'Overwrite "' + preset.name + '" with saved settings from ' + label + '?', "Save")) {
+      return;
+    }
+    const saved = action === "save"
+      ? await presetRequest("/" + preset.id, "PUT", { device_id, preview: preset.settings })
+      : await presetRequest("", "POST", data);
+    presets = presets.filter(p => p.id !== saved.data.id);
+    presets.push(saved.data);
+    presets.sort((a, b) => a.name.localeCompare(b.name));
+    showPresets(saved.data.id);
+    if (action === "create") $("preset-name").value = "";
+    status.textContent = (action === "import" ? "Imported " : "Saved ") + saved.data.name + ".";
+  } catch (error) {
+    status.classList.add("error");
+    status.textContent = error instanceof SyntaxError ? "Invalid JSON file." : error.message;
+  } finally {
+    tools.disabled = false;
+    $("preset-file").value = "";
+  }
+}
+
+function wirePresets() {
+  $("preset-cancel").addEventListener("click", () => $("preset-dialog").close());
+  $("preset-create").addEventListener("click", () => runPreset("create"));
+  for (const action of ["save", "apply", "delete", "export"]) {
+    $("preset-" + action).addEventListener("click", () => runPreset(action));
+  }
+  $("preset-import").addEventListener("click", () => $("preset-file").click());
+  $("preset-file").addEventListener("change", () => runPreset("import"));
+}
+
 function wireEvents() {
+  wirePresets();
   document.querySelectorAll(".nav-btn").forEach((b) => {
     b.addEventListener("click", () => switchTab(b.dataset.tab));
   });
