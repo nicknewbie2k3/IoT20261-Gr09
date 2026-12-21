@@ -3,387 +3,308 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>IoT Control Center — Group 9</title>
+  <title>IoT Environmental Controller</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div class="shell">
-    <!-- Compact Top Bar -->
-    <header class="topbar">
-      <div class="brand">
-        <div class="logo">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-            <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/>
-          </svg>
-        </div>
-        <div>
-          <h1>IoT Control Center</h1>
-          <div class="meta">
-            <span class="dot online" id="db-dot"></span>
-            <span id="db-status-text">Layerbase PostgreSQL</span>
-            <span class="sep">·</span>
-            <span id="last-sync">--:--:--</span>
-          </div>
-        </div>
+  <main class="canvas">
+    <!-- Minimal Header -->
+    <header class="header">
+      <div class="title-wrap">
+        <h1>IoT Controller</h1>
+        <select id="set-selector" class="set-select" aria-label="Active sensor set">
+          <option value="default">0a</option>
+        </select>
+        <span class="live-dot online" id="db-dot" title="Layerbase Live DB"></span>
       </div>
-
-      <div class="top-actions">
-        <span class="live-tag" id="header-mode-tag">Live DB</span>
-        <button id="btn-auto-toggle" class="auto-btn on" type="button">
-          <span class="dot-sm"></span>
-          <span id="auto-toggle-label">Auto: ON</span>
-        </button>
-      </div>
+      <nav class="nav" role="tablist">
+        <button class="nav-btn active" data-tab="grid" type="button">Grid<span id="tab-unassigned-count" class="nav-badge warn hidden">0</span></button>
+        <button class="nav-btn" data-tab="control" type="button">Control</button>
+        <button class="nav-btn" data-tab="trends" type="button">Trends</button>
+        <button class="nav-btn" data-tab="logs" type="button">Logs<span id="tab-alert-count" class="nav-badge hidden">0</span></button>
+        <button class="nav-btn" data-tab="limits" type="button">Limits</button>
+      </nav>
     </header>
 
-    <!-- Inactive Sensors Warning Banner (Display Paused) -->
-    <section id="inactive-banner" class="inactive-banner hidden" role="alert">
-      <div class="inactive-left">
-        <span class="pause-icon">❚❚</span>
-        <div>
-          <div class="inactive-title">Sensors Inactive — Display Paused</div>
-          <div class="inactive-msg" id="inactive-banner-msg">No recent sensor data received in Layerbase.</div>
+    <!-- Inactive Warning Bar (shown only when active set's sensors stop reporting) -->
+    <div id="inactive-banner" class="notice warn hidden" role="alert">
+      <span id="inactive-banner-msg">Sensors inactive — display paused</span>
+    </div>
+
+    <!-- Out-of-Range Alert Bar -->
+    <div id="alert-banner" class="notice crit hidden" role="alert">
+      <span id="alert-banner-list"></span>
+      <button id="btn-ack-all-banner" class="notice-btn" type="button">Ack</button>
+    </div>
+
+    <!-- TAB 1: SENSOR GRID MAP (Default Landing View — 3x3: 0-2, a-c) -->
+    <section id="tab-grid" class="view active">
+      <div id="unassigned-strip" class="sub-card hidden">
+        <div class="sub-head">
+          <h2>Unassigned ESP32 Boards</h2>
+        </div>
+        <div id="unassigned-list" class="unassigned-list"></div>
+      </div>
+
+      <div class="grid-panel">
+        <div class="grid-legend">
+          <span><i class="lg-dot empty"></i>Empty</span>
+          <span><i class="lg-dot inactive"></i>Inactive</span>
+          <span><i class="lg-dot warning"></i>Warning</span>
+          <span><i class="lg-dot normal"></i>Normal</span>
+        </div>
+        <div id="grid-map" class="grid-map"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: MAIN CONTROLLER (Speedtest SVG Gauges + Minimal Sliders + 2 Circle Buttons) -->
+    <section id="tab-control" class="view">
+      <div class="gauges-grid" id="gauges-grid">
+        <div class="gauge-card" id="card-temp">
+          <div class="gauge-title">Temperature</div>
+          <div class="gauge-svg-wrap">
+            <svg class="gauge-svg" viewBox="0 0 180 150" aria-label="Temperature gauge">
+              <path class="gauge-track" d="M 33.4 137.5 A 74 74 0 1 1 146.6 137.5" />
+              <path class="gauge-arc" id="arc-temp" d="M 33.4 137.5 A 74 74 0 1 1 146.6 137.5" />
+            </svg>
+            <div class="gauge-readout">
+              <span id="temp-current">--</span><span class="unit">°C</span>
+            </div>
+          </div>
+          <div class="gauge-bounds"><span>0</span><span>50</span></div>
+        </div>
+
+        <div class="gauge-card" id="card-humidity">
+          <div class="gauge-title">Humidity</div>
+          <div class="gauge-svg-wrap">
+            <svg class="gauge-svg" viewBox="0 0 180 150" aria-label="Humidity gauge">
+              <path class="gauge-track" d="M 33.4 137.5 A 74 74 0 1 1 146.6 137.5" />
+              <path class="gauge-arc" id="arc-humidity" d="M 33.4 137.5 A 74 74 0 1 1 146.6 137.5" />
+            </svg>
+            <div class="gauge-readout">
+              <span id="humidity-current">--</span><span class="unit">%</span>
+            </div>
+          </div>
+          <div class="gauge-bounds"><span>0</span><span>100</span></div>
+        </div>
+
+        <div class="gauge-card" id="card-soil">
+          <div class="gauge-title">Dirt Moisture</div>
+          <div class="gauge-svg-wrap">
+            <svg class="gauge-svg" viewBox="0 0 180 150" aria-label="Dirt Moisture gauge">
+              <path class="gauge-track" d="M 33.4 137.5 A 74 74 0 1 1 146.6 137.5" />
+              <path class="gauge-arc" id="arc-soil" d="M 33.4 137.5 A 74 74 0 1 1 146.6 137.5" />
+            </svg>
+            <div class="gauge-readout">
+              <span id="soil-current">--</span><span class="unit">%</span>
+            </div>
+          </div>
+          <div class="gauge-bounds"><span>0</span><span>100</span></div>
+        </div>
+
+        <div class="gauge-card" id="card-water">
+          <div class="gauge-title">Water Level</div>
+          <div class="gauge-svg-wrap">
+            <svg class="gauge-svg" viewBox="0 0 180 150" aria-label="Water Level gauge">
+              <path class="gauge-track" d="M 33.4 137.5 A 74 74 0 1 1 146.6 137.5" />
+              <path class="gauge-arc" id="arc-water" d="M 33.4 137.5 A 74 74 0 1 1 146.6 137.5" />
+            </svg>
+            <div class="gauge-readout">
+              <span id="water-current">--</span><span class="unit">%</span>
+            </div>
+          </div>
+          <div class="gauge-bounds"><span>0</span><span>100</span></div>
+        </div>
+      </div>
+
+      <!-- Minimal Target Sliders -->
+      <div class="sliders-stack">
+        <div class="slider-item theme-temp">
+          <div class="slider-label">Set Temperature</div>
+          <div class="slider-row">
+            <span class="slider-val" id="val-temp">--°C</span>
+            <input type="range" class="clean-range" id="temp_target_slider" min="15" max="40" step="0.5" />
+          </div>
+        </div>
+
+        <div class="slider-item theme-humidity">
+          <div class="slider-label">Set Humidity</div>
+          <div class="slider-row">
+            <span class="slider-val" id="val-humidity">--%</span>
+            <input type="range" class="clean-range" id="humidity_target_slider" min="20" max="95" step="1" />
+          </div>
+        </div>
+
+        <div class="slider-item theme-soil">
+          <div class="slider-label">Set Dirt Moisture</div>
+          <div class="slider-row">
+            <span class="slider-val" id="val-soil">--%</span>
+            <input type="range" class="clean-range" id="soil_target_slider" min="0" max="100" step="1" />
+          </div>
+        </div>
+
+        <div class="slider-item theme-water">
+          <div class="slider-label">Set Water Level</div>
+          <div class="slider-row">
+            <span class="slider-val" id="val-water">--%</span>
+            <input type="range" class="clean-range" id="water_target_slider" min="0" max="100" step="1" />
+          </div>
+        </div>
+
+        <div class="save-toast" id="save-toast"></div>
+      </div>
+
+      <!-- Big Circular ON / OFF Controls -->
+      <div class="circles-row">
+        <div class="circle-item">
+          <span class="circle-label">Auto Mode</span>
+          <button id="btn-auto-toggle" class="circle-btn on" type="button">ON</button>
+        </div>
+        <div class="circle-item">
+          <span class="circle-label">Add Water</span>
+          <div id="ind-add-water" class="circle-btn off add-water-circle" aria-live="polite">OFF</div>
         </div>
       </div>
     </section>
 
-    <!-- Compact Active Alert Strip -->
-    <section id="alert-banner" class="alert-strip hidden">
-      <div class="alert-strip-msg" id="alert-banner-list"></div>
-      <div class="alert-strip-actions">
-        <button id="btn-view-alerts" class="btn-link" type="button">View Alerts</button>
-        <button id="btn-ack-all-banner" class="btn-subtle" type="button">Ack All</button>
-      </div>
-    </section>
-
-    <!-- 4-Card Sensor Overview -->
-    <section class="cards-grid" id="cards-grid">
-      <!-- Water Level -->
-      <article class="card accent-water" id="card-water">
-        <div class="card-top">
-          <span class="card-label">Water Level</span>
-          <span id="water-status-badge" class="pill neutral">Loading</span>
-        </div>
-        <div class="card-value">
-          <span id="water-current">--</span><small>raw</small>
-          <span class="value-pct" id="water-pct-display">--%</span>
-        </div>
-        <div class="bar-wrap">
-          <div class="bar">
-            <div class="bar-safe" id="water-safe-zone"></div>
-            <div class="bar-target" id="water-target-pin"></div>
-            <div class="bar-now water" id="water-current-pin"></div>
-          </div>
-          <div class="bar-caption">
-            <span>Target <strong id="water-target-val">--</strong></span>
-            <span id="water-range-val">-- – --</span>
-          </div>
-        </div>
-        <div class="card-foot" id="water-actuator-chip">Idle</div>
-      </article>
-
-      <!-- Dirt Moisture -->
-      <article class="card accent-soil" id="card-soil">
-        <div class="card-top">
-          <span class="card-label">Dirt Moisture</span>
-          <span id="soil-status-badge" class="pill neutral">Loading</span>
-        </div>
-        <div class="card-value">
-          <span id="soil-current">--</span><small>%</small>
-          <span class="value-pct" id="soil-raw-display">-- raw</span>
-        </div>
-        <div class="bar-wrap">
-          <div class="bar">
-            <div class="bar-safe" id="soil-safe-zone"></div>
-            <div class="bar-target" id="soil-target-pin"></div>
-            <div class="bar-now soil" id="soil-current-pin"></div>
-          </div>
-          <div class="bar-caption">
-            <span>Target <strong id="soil-target-val">--</strong>%</span>
-            <span id="soil-range-val">-- – --%</span>
-          </div>
-        </div>
-        <div class="card-foot" id="soil-actuator-chip">Idle</div>
-      </article>
-
-      <!-- Temperature -->
-      <article class="card accent-temp" id="card-temp">
-        <div class="card-top">
-          <span class="card-label">Temperature</span>
-          <span id="temp-status-badge" class="pill neutral">Loading</span>
-        </div>
-        <div class="card-value">
-          <span id="temp-current">--</span><small>°C</small>
-        </div>
-        <div class="bar-wrap">
-          <div class="bar">
-            <div class="bar-safe" id="temp-safe-zone"></div>
-            <div class="bar-target" id="temp-target-pin"></div>
-            <div class="bar-now temp" id="temp-current-pin"></div>
-          </div>
-          <div class="bar-caption">
-            <span>Target <strong id="temp-target-val">--</strong>°C</span>
-            <span id="temp-range-val">-- – --°C</span>
-          </div>
-        </div>
-        <div class="card-foot" id="temp-actuator-chip">Idle</div>
-      </article>
-
-      <!-- Humidity -->
-      <article class="card accent-humidity" id="card-humidity">
-        <div class="card-top">
-          <span class="card-label">Humidity</span>
-          <span id="humidity-status-badge" class="pill neutral">Loading</span>
-        </div>
-        <div class="card-value">
-          <span id="humidity-current">--</span><small>%</small>
-        </div>
-        <div class="bar-wrap">
-          <div class="bar">
-            <div class="bar-safe" id="humidity-safe-zone"></div>
-            <div class="bar-target" id="humidity-target-pin"></div>
-            <div class="bar-now humidity" id="humidity-current-pin"></div>
-          </div>
-          <div class="bar-caption">
-            <span>Target <strong id="humidity-target-val">--</strong>%</span>
-            <span id="humidity-range-val">-- – --%</span>
-          </div>
-        </div>
-        <div class="card-foot" id="humidity-actuator-chip">Idle</div>
-      </article>
-    </section>
-
-    <!-- Tab Bar -->
-    <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="targets" type="button">Targets &amp; Control</button>
-      <button class="tab" data-tab="trends" type="button">Trends</button>
-      <button class="tab" data-tab="logs" type="button">
-        History &amp; Alerts
-        <span id="tab-alert-count" class="tab-badge hidden">0</span>
-      </button>
-    </nav>
-
-    <!-- TAB 1: Targets & Control -->
-    <section id="tab-targets" class="tab-panel active">
-      <form id="settings-form" class="panel">
-        <div class="panel-head">
-          <div>
-            <h2>Desired Targets</h2>
-            <p class="sub">Adjust target values and save to Layerbase. Expand limits only when needed.</p>
-          </div>
-          <div class="presets">
-            <button class="btn-subtle" type="button" data-preset="optimal">Optimal</button>
-            <button class="btn-subtle" type="button" data-preset="high_water">Fill Water &amp; Soil</button>
-            <button class="btn-subtle" type="button" data-preset="cool_humid">Cool &amp; Humid</button>
-          </div>
-        </div>
-
-        <div class="targets-grid">
-          <!-- Water Target -->
-          <div class="target-box">
-            <div class="target-head">
-              <span class="dot-label"><i class="swatch water"></i>Water Level (raw)</span>
-              <span class="hint" id="form-water-pct-hint">--%</span>
-            </div>
-            <div class="slider-pair">
-              <input type="range" id="water_target_slider" min="0" max="2000" step="10" />
-              <input type="number" id="water_target" name="water_target" min="0" max="4095" step="10" required />
-            </div>
-            <details class="limits-toggle">
-              <summary>Min / Max Limits &amp; Tolerance</summary>
-              <div class="limits-grid four">
-                <label>Min <input type="number" id="water_min" name="water_min" min="0" max="4095" required /></label>
-                <label>Max <input type="number" id="water_max" name="water_max" min="0" max="4095" required /></label>
-                <label>±Tol <input type="number" id="water_tolerance" name="water_tolerance" min="0" max="500" required /></label>
-                <label>Max Raw <input type="number" id="water_sensor_max" name="water_sensor_max" min="500" max="4095" required /></label>
-              </div>
-            </details>
-          </div>
-
-          <!-- Dirt Moisture Target -->
-          <div class="target-box">
-            <div class="target-head">
-              <span class="dot-label"><i class="swatch soil"></i>Dirt Moisture (%)</span>
-              <span class="hint" id="form-soil-calib-hint">Dry 2500 · Wet 1050</span>
-            </div>
-            <div class="slider-pair">
-              <input type="range" id="soil_target_slider" min="0" max="100" step="1" />
-              <input type="number" id="soil_target" name="soil_target" min="0" max="100" step="1" required />
-            </div>
-            <details class="limits-toggle">
-              <summary>Min / Max Limits &amp; Sensor Calibration</summary>
-              <div class="limits-grid five">
-                <label>Min (%) <input type="number" id="soil_min" name="soil_min" min="0" max="100" required /></label>
-                <label>Max (%) <input type="number" id="soil_max" name="soil_max" min="0" max="100" required /></label>
-                <label>±Tol (%) <input type="number" id="soil_tolerance" name="soil_tolerance" min="0" max="30" required /></label>
-                <label>Dry 0% Raw <input type="number" id="soil_dry_raw" name="soil_dry_raw" min="100" max="4095" required /></label>
-                <label>Wet 100% Raw <input type="number" id="soil_wet_raw" name="soil_wet_raw" min="0" max="4095" required /></label>
-              </div>
-            </details>
-          </div>
-
-          <!-- Temperature Target -->
-          <div class="target-box">
-            <div class="target-head">
-              <span class="dot-label"><i class="swatch temp"></i>Temperature (°C)</span>
-            </div>
-            <div class="slider-pair">
-              <input type="range" id="temp_target_slider" min="15" max="40" step="0.5" />
-              <input type="number" id="temp_target" name="temp_target" min="0" max="60" step="0.1" required />
-            </div>
-            <details class="limits-toggle">
-              <summary>Min / Max Limits &amp; Tolerance</summary>
-              <div class="limits-grid three">
-                <label>Min (°C) <input type="number" id="temp_min" name="temp_min" min="0" max="60" step="0.5" required /></label>
-                <label>Max (°C) <input type="number" id="temp_max" name="temp_max" min="0" max="60" step="0.5" required /></label>
-                <label>±Tol (°C) <input type="number" id="temp_tolerance" name="temp_tolerance" min="0" max="5" step="0.1" required /></label>
-              </div>
-            </details>
-          </div>
-
-          <!-- Humidity Target -->
-          <div class="target-box">
-            <div class="target-head">
-              <span class="dot-label"><i class="swatch humidity"></i>Humidity (%)</span>
-            </div>
-            <div class="slider-pair">
-              <input type="range" id="humidity_target_slider" min="20" max="95" step="1" />
-              <input type="number" id="humidity_target" name="humidity_target" min="0" max="100" step="0.5" required />
-            </div>
-            <details class="limits-toggle">
-              <summary>Min / Max Limits &amp; Tolerance</summary>
-              <div class="limits-grid three">
-                <label>Min (%) <input type="number" id="humidity_min" name="humidity_min" min="0" max="100" step="1" required /></label>
-                <label>Max (%) <input type="number" id="humidity_max" name="humidity_max" min="0" max="100" step="1" required /></label>
-                <label>±Tol (%) <input type="number" id="humidity_tolerance" name="humidity_tolerance" min="0" max="20" step="0.5" required /></label>
-              </div>
-            </details>
-          </div>
-        </div>
-
-        <div class="panel-footer">
-          <label class="timeout-inline" title="Pause display and warn if no new database readings arrive within this many seconds">
-            Inactive Timeout
-            <input type="number" id="sensor_timeout_seconds" name="sensor_timeout_seconds" min="5" max="3600" step="5" value="30" required />
-            <span>s</span>
-          </label>
-          <div class="save-group">
-            <span id="save-feedback" class="save-feedback"></span>
-            <button type="submit" id="btn-save" class="btn-primary">Save Targets</button>
-          </div>
-        </div>
-      </form>
-
-      <!-- Compact Live Controller Analysis Summary -->
-      <div class="panel analysis-panel">
-        <div class="panel-head compact">
-          <h2>Simulated Controller Analysis</h2>
-          <span id="mode-pill" class="pill neutral">Live DB</span>
-        </div>
-        <div class="analysis-grid">
-          <div class="analysis-row"><i class="swatch water"></i><span id="reason-water">Analyzing water level...</span></div>
-          <div class="analysis-row"><i class="swatch soil"></i><span id="reason-soil">Analyzing dirt moisture...</span></div>
-          <div class="analysis-row"><i class="swatch temp"></i><span id="reason-temp">Analyzing temperature...</span></div>
-          <div class="analysis-row"><i class="swatch humidity"></i><span id="reason-humidity">Analyzing humidity...</span></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 2: Trends -->
-    <section id="tab-trends" class="tab-panel">
-      <div id="trends-paused-note" class="paused-note hidden">
-        Display paused — charts are frozen at the last recorded Layerbase readings until sensors become active again.
-      </div>
+    <!-- TAB 3: TRENDS -->
+    <section id="tab-trends" class="view">
       <div class="charts-grid" id="charts-grid">
-        <article class="panel chart-box">
-          <div class="panel-head compact">
-            <h2>Water Level</h2>
-            <span class="legend"><i class="lg water"></i>Reading <i class="lg-dash target"></i>Target <i class="lg-dash limit"></i>Limits</span>
-          </div>
-          <canvas id="chart-water" height="180"></canvas>
-        </article>
-
-        <article class="panel chart-box">
-          <div class="panel-head compact">
-            <h2>Dirt Moisture (%)</h2>
-            <span class="legend"><i class="lg soil"></i>Reading <i class="lg-dash target"></i>Target <i class="lg-dash limit"></i>Limits</span>
-          </div>
-          <canvas id="chart-soil" height="180"></canvas>
-        </article>
-
-        <article class="panel chart-box">
-          <div class="panel-head compact">
-            <h2>Temperature (°C)</h2>
-            <span class="legend"><i class="lg temp"></i>Reading <i class="lg-dash target"></i>Target <i class="lg-dash limit"></i>Limits</span>
-          </div>
-          <canvas id="chart-temp" height="180"></canvas>
-        </article>
-
-        <article class="panel chart-box">
-          <div class="panel-head compact">
-            <h2>Humidity (%)</h2>
-            <span class="legend"><i class="lg humidity"></i>Reading <i class="lg-dash target"></i>Target <i class="lg-dash limit"></i>Limits</span>
-          </div>
-          <canvas id="chart-humidity" height="180"></canvas>
-        </article>
+        <div class="chart-card">
+          <div class="chart-head"><span>Temperature (°C)</span></div>
+          <canvas id="chart-temp" height="170"></canvas>
+        </div>
+        <div class="chart-card">
+          <div class="chart-head"><span>Humidity (%)</span></div>
+          <canvas id="chart-humidity" height="170"></canvas>
+        </div>
+        <div class="chart-card">
+          <div class="chart-head"><span>Dirt Moisture (%)</span></div>
+          <canvas id="chart-soil" height="170"></canvas>
+        </div>
+        <div class="chart-card">
+          <div class="chart-head"><span>Water Level (%)</span></div>
+          <canvas id="chart-water" height="170"></canvas>
+        </div>
       </div>
     </section>
 
-    <!-- TAB 3: History & Alerts -->
-    <section id="tab-logs" class="tab-panel">
-      <div class="logs-grid">
-        <article class="panel">
-          <div class="panel-head compact">
-            <h2>Control Action History</h2>
-            <select id="action-filter" class="select-sm">
-              <option value="">All Sensors</option>
-              <option value="water_level">Water Level</option>
+    <!-- TAB 4: LOGS & ALERTS -->
+    <section id="tab-logs" class="view">
+      <div class="logs-stack">
+        <div class="sub-card">
+          <div class="sub-head">
+            <h2>Alerts</h2>
+            <button id="btn-ack-all-table" class="btn-outline" type="button">Ack All</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Time</th><th>Level</th><th>Message</th><th></th></tr>
+              </thead>
+              <tbody id="alert-logs-body"><tr><td colspan="4" class="empty">Loading...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="sub-card">
+          <div class="sub-head">
+            <h2>Control Actions</h2>
+            <select id="action-filter" class="select-clean">
+              <option value="">All</option>
               <option value="soil_moisture">Dirt Moisture</option>
-              <option value="temperature">Temperature</option>
-              <option value="humidity">Humidity</option>
+              <option value="water_level">Water Level</option>
             </select>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Actuator</th>
-                  <th>Action</th>
-                  <th>Reading → Target</th>
-                  <th>Notes</th>
-                </tr>
+                <tr><th>Time</th><th>Actuator</th><th>State</th><th>Value → Target</th></tr>
               </thead>
-              <tbody id="action-logs-body">
-                <tr><td colspan="5" class="empty">Loading...</td></tr>
-              </tbody>
+              <tbody id="action-logs-body"><tr><td colspan="4" class="empty">Loading...</td></tr></tbody>
             </table>
           </div>
-        </article>
-
-        <article class="panel">
-          <div class="panel-head compact">
-            <h2>Alerts</h2>
-            <button id="btn-ack-all-table" class="btn-subtle" type="button">Acknowledge All</button>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Severity</th>
-                  <th>Message</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody id="alert-logs-body">
-                <tr><td colspan="4" class="empty">Loading...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </article>
+        </div>
       </div>
     </section>
+
+    <!-- TAB 5: LIMITS & CALIBRATION -->
+    <section id="tab-limits" class="view">
+      <form id="limits-form" class="sub-card limits-form">
+        <div class="sub-head">
+          <h2>Limits (<span id="limits-set-label">0a</span>)</h2>
+          <button type="submit" id="btn-save-limits" class="btn-blue">Save</button>
+        </div>
+
+        <div class="limit-row">
+          <span class="limit-name">Temperature (°C)</span>
+          <label>Min <input type="number" id="temp_min" step="0.5" required /></label>
+          <label>Max <input type="number" id="temp_max" step="0.5" required /></label>
+          <label>±Tol <input type="number" id="temp_tolerance" step="0.1" required /></label>
+        </div>
+
+        <div class="limit-row">
+          <span class="limit-name">Humidity (%)</span>
+          <label>Min <input type="number" id="humidity_min" step="1" required /></label>
+          <label>Max <input type="number" id="humidity_max" step="1" required /></label>
+          <label>±Tol <input type="number" id="humidity_tolerance" step="0.5" required /></label>
+        </div>
+
+        <div class="limit-row five">
+          <span class="limit-name">Dirt Moisture (%)</span>
+          <label>Min % <input type="number" id="soil_min" min="0" max="100" required /></label>
+          <label>Max % <input type="number" id="soil_max" min="0" max="100" required /></label>
+          <label>Dry 0% <input type="number" id="soil_dry_raw" min="100" max="4095" required /></label>
+          <label>Wet 100% <input type="number" id="soil_wet_raw" min="0" max="4095" required /></label>
+        </div>
+
+        <div class="limit-row five">
+          <span class="limit-name">Water Level (raw)</span>
+          <label>Min <input type="number" id="water_min" min="0" max="4095" required /></label>
+          <label>Max <input type="number" id="water_max" min="0" max="4095" required /></label>
+          <label>±Tol <input type="number" id="water_tolerance" min="0" max="500" required /></label>
+          <label>100% Raw <input type="number" id="water_sensor_max" min="500" max="4095" required /></label>
+        </div>
+
+        <div class="limit-row two">
+          <span class="limit-name">Sensor Timeout</span>
+          <label>Seconds <input type="number" id="sensor_timeout_seconds" min="5" max="3600" step="5" required /></label>
+        </div>
+
+        <div id="limits-feedback" class="limits-feedback"></div>
+      </form>
+    </section>
+  </main>
+
+  <!-- Position Picker Modal (auto-opens when a new unassigned ESP32 connects, or on Move) -->
+  <div id="assign-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-title">Choose Set Position</h2>
+          <div class="modal-sub">ESP32: <code id="modal-device-id">--</code> <span id="modal-preview"></span></div>
+        </div>
+        <button id="btn-modal-close" class="modal-x" type="button" aria-label="Close">×</button>
+      </div>
+
+      <div id="modal-grid-picker" class="picker-grid"></div>
+
+      <div class="picker-custom">
+        <label>Row <input type="number" id="pick-row" min="0" max="99" value="0" /></label>
+        <label>Col <input type="text" id="pick-col" maxlength="2" value="a" /></label>
+        <div class="pick-preview">Set name: <strong id="pick-name-preview">0a</strong></div>
+      </div>
+
+      <div id="modal-error" class="modal-error"></div>
+
+      <div class="modal-foot">
+        <button id="btn-modal-later" class="btn-outline" type="button">Later</button>
+        <button id="btn-modal-confirm" class="btn-blue" type="button">Confirm (0a)</button>
+      </div>
+    </div>
   </div>
 
   <script src="/static/app.js"></script>

@@ -1,141 +1,88 @@
 import json
 import time
 import paho.mqtt.client as mqtt
-import psycopg2
 
-# Load configuration dynamically from config.txt
-config = {}
-try:
-  with open("config.txt", "r") as f:
-    for line in f:
-      line = line.strip()
-      if line and not line.startswith("#") and "=" in line:
-        key, value = line.split("=", 1)
-        config[key.strip()] = value.strip()
-  print("Configuration loaded successfully from config.txt")
-except FileNotFoundError:
-  print(
-      "Error: 'config.txt' not found! Please create it in the project folder."
-  )
+import db
 
-DATABASE_URL = config.get("DATABASE_URL")
-MQTT_BROKER = config.get("MQTT_BROKER", "localhost")
-MQTT_TOPIC = config.get("MQTT_TOPIC", "lab/group9/sensors")
+CONFIG = db.CONFIG
+MQTT_BROKER = CONFIG["MQTT_BROKER"]
+MQTT_LEGACY_TOPIC = CONFIG["MQTT_TOPIC"]
+MQTT_DEVICES_TOPIC = CONFIG["MQTT_DEVICES_TOPIC"]
 
 
-def init_db():
-  """Creates tables without an ID column if they don't exist yet."""
-  try:
-    conn = psycopg2.connect(DATABASE_URL)
-    cursor = conn.cursor()
-
-    # Table 1: DHT11 Sensor Data (No ID)
-    cursor.execute("""
-            CREATE TABLE IF NOT EXISTS dht11_readings (
-                temperature FLOAT NOT NULL,
-                humidity FLOAT NOT NULL,
-                recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-        """)
-
-    # Table 2: Water Level Sensor Data (No ID)
-    cursor.execute("""
-            CREATE TABLE IF NOT EXISTS water_level_readings (
-                water_level_raw INT NOT NULL,
-                recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-        """)
-
-    conn.commit()
-    cursor.close()
-    conn.close()
-    print("Database tables verified/created successfully (without ID).")
-  except Exception as e:
-    print(f"Database initialization error: {e}")
+def extract_device_id(topic, data):
+    """Resolve unique ESP32 device_id from JSON payload or MQTT topic lab/group9/devices/<id>/sensors."""
+    if isinstance(data, dict) and data.get("device_id"):
+        return str(data["device_id"]).strip()
+    parts = topic.strip("/").split("/")
+    if len(parts) >= 4 and parts[-1] == "sensors" and parts[-3] == "devices":
+        return parts[-2].strip()
+    return db.DEFAULT_DEVICE_ID
 
 
-def save_to_layerbase(temp, humidity, water_raw):
-  """Inserts sensor data and trims tables to keep only the latest 100 rows."""
-  try:
-    conn = psycopg2.connect(DATABASE_URL)
-    cursor = conn.cursor()
+def save_to_layerbase(device_id, temp, humidity, water_raw, soil_raw=None):
+    """Inserts per-device sensor data into Layerbase without row trimming."""
+    try:
+        db.register_device(device_id)
+        with db.get_db_connection() as conn:
+            with conn.cursor() as cursor:
+                if temp is not None and humidity is not None:
+                    cursor.execute(
+                        "INSERT INTO dht11_readings (device_id, temperature, humidity) VALUES (%s, %s, %s);",
+                        (device_id, float(temp), float(humidity)),
+                    )
 
-    # 1. Insert DHT11 readings
-    cursor.execute(
-        "INSERT INTO dht11_readings (temperature, humidity) VALUES (%s, %s)",
-        (temp, humidity),
-    )
+                if water_raw is not None:
+                    cursor.execute(
+                        "INSERT INTO water_level_readings (device_id, water_level_raw) VALUES (%s, %s);",
+                        (device_id, int(water_raw)),
+                    )
 
-    # 2. Trim dht11_readings using ctid/recorded_at to keep latest 100 rows
-    cursor.execute("""
-            DELETE FROM dht11_readings 
-            WHERE ctid NOT IN (
-                SELECT ctid FROM dht11_readings 
-                ORDER BY recorded_at DESC 
-                LIMIT 100
-            );
-        """)
+                if soil_raw is not None:
+                    cursor.execute(
+                        "INSERT INTO soil_moisture_readings (device_id, soil_moisture_raw) VALUES (%s, %s);",
+                        (device_id, int(soil_raw)),
+                    )
 
-    # 3. Insert Water Level readings
-    cursor.execute(
-        "INSERT INTO water_level_readings (water_level_raw) VALUES (%s)",
-        (water_raw,),
-    )
-
-    # 4. Trim water_level_readings using ctid/recorded_at to keep latest 100 rows
-    cursor.execute("""
-            DELETE FROM water_level_readings 
-            WHERE ctid NOT IN (
-                SELECT ctid FROM water_level_readings 
-                ORDER BY recorded_at DESC 
-                LIMIT 100
-            );
-        """)
-
-    conn.commit()
-    cursor.close()
-    conn.close()
-
-    print(
-        "-> Successfully saved and trimmed tables to max 100 rows (no ID"
-        " column)!"
-    )
-
-  except Exception as e:
-    print(f"Database error during insert/trim: {e}")
+        print(f"-> Saved readings for device '{device_id}'")
+    except Exception as e:
+        print(f"Database error during insert for '{device_id}': {e}")
 
 
 def on_message(client, userdata, msg):
-  payload_str = msg.payload.decode("utf-8")
-  print(f"Received JSON payload: {payload_str}")
+    payload_str = msg.payload.decode("utf-8")
+    print(f"Received [{msg.topic}]: {payload_str}")
 
-  try:
-    data = json.loads(payload_str)
-    temp = float(data["temperature_c"])
-    humidity = float(data["humidity_percent"])
-    water_raw = int(data["water_level_raw"])
+    try:
+        data = json.loads(payload_str)
+        device_id = extract_device_id(msg.topic, data)
+        temp = float(data["temperature_c"]) if data.get("temperature_c") is not None else None
+        humidity = float(data["humidity_percent"]) if data.get("humidity_percent") is not None else None
+        water_raw = int(data["water_level_raw"]) if data.get("water_level_raw") is not None else None
+        soil_raw = int(data["soil_moisture_raw"]) if data.get("soil_moisture_raw") is not None else None
 
-    save_to_layerbase(temp, humidity, water_raw)
-
-  except Exception as e:
-    print(f"Failed to parse or save payload: {e}")
+        save_to_layerbase(device_id, temp, humidity, water_raw, soil_raw)
+    except Exception as e:
+        print(f"Failed to parse or save payload: {e}")
 
 
 if __name__ == "__main__":
-  init_db()
+    db.init_control_tables()
 
-  client = mqtt.Client()
-  client.on_message = on_message
+    client = mqtt.Client()
+    client.on_message = on_message
 
-  print(f"Connecting to MQTT broker at {MQTT_BROKER}...")
-  client.connect(MQTT_BROKER, 1883, 60)
-  client.subscribe(MQTT_TOPIC)
+    print(f"Connecting to MQTT broker at {MQTT_BROKER}...")
+    client.connect(MQTT_BROKER, 1883, 60)
+    client.subscribe(MQTT_DEVICES_TOPIC)
+    client.subscribe(MQTT_LEGACY_TOPIC)
+    print(f"Subscribed to '{MQTT_DEVICES_TOPIC}' and legacy '{MQTT_LEGACY_TOPIC}'")
 
-  client.loop_start()
-  print("Backend worker is listening for sensor packets...")
+    client.loop_start()
+    print("Backend worker is listening for multi-ESP32 sensor packets...")
 
-  try:
-    while True:
-      time.sleep(1)
-  except KeyboardInterrupt:
-    client.loop_stop()
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        client.loop_stop()

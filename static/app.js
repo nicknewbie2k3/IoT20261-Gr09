@@ -1,276 +1,434 @@
 const state = {
-  settingsLoaded: false,
-  formDirty: false,
+  activeDeviceId: null,
+  settingsLoadedFor: null,
+  sliderDragging: false,
+  limitsDirty: false,
   latestSnapshot: null,
   latestHistory: null,
-  activeTab: "targets",
+  sets: [],
+  activeTab: "grid",
+  arcLength: 335,
+  dismissedPromptIds: new Set(),
+  modalDeviceId: null,
 };
 
-const PRESETS = {
-  optimal: {
-    water_target: 1200, water_min: 600, water_max: 1800, water_tolerance: 50, water_sensor_max: 2000,
-    soil_target: 60, soil_min: 30, soil_max: 85, soil_tolerance: 5, soil_dry_raw: 2500, soil_wet_raw: 1050,
-    temp_target: 25.0, temp_min: 20.0, temp_max: 30.0, temp_tolerance: 0.5,
-    humidity_target: 65.0, humidity_min: 50.0, humidity_max: 75.0, humidity_tolerance: 2.0,
-  },
-  high_water: {
-    water_target: 1650, water_min: 900, water_max: 1950, water_tolerance: 50, water_sensor_max: 2000,
-    soil_target: 75, soil_min: 45, soil_max: 90, soil_tolerance: 5, soil_dry_raw: 2500, soil_wet_raw: 1050,
-    temp_target: 24.5, temp_min: 20.0, temp_max: 29.0, temp_tolerance: 0.5,
-    humidity_target: 62.0, humidity_min: 48.0, humidity_max: 75.0, humidity_tolerance: 2.0,
-  },
-  cool_humid: {
-    water_target: 1400, water_min: 800, water_max: 1850, water_tolerance: 50, water_sensor_max: 2000,
-    soil_target: 70, soil_min: 40, soil_max: 88, soil_tolerance: 5, soil_dry_raw: 2500, soil_wet_raw: 1050,
-    temp_target: 22.5, temp_min: 19.0, temp_max: 27.0, temp_tolerance: 0.5,
-    humidity_target: 76.0, humidity_min: 60.0, humidity_max: 86.0, humidity_tolerance: 2.0,
-  },
-};
+const GRID_ROWS = [0, 1, 2];
+const GRID_COLS = ["a", "b", "c"];
 
 const $ = (id) => document.getElementById(id);
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-function pillClass(item) {
-  if (!item) return "neutral";
-  if (item.inactive || item.status === "INACTIVE") return "warn";
-  if (item.alert && item.alert.active) return item.alert.severity === "CRITICAL" ? "crit" : "warn";
-  if (item.status === "ON_TARGET") return "ok";
-  if (item.status === "PAUSED") return "neutral";
-  return "active";
+const SLIDER_COLORS = {
+  temp_target_slider: "#f59e0b",
+  humidity_target_slider: "#d946ef",
+  soil_target_slider: "#10b981",
+  water_target_slider: "#2563eb",
+};
+
+function initGaugeArcs() {
+  const sample = $("arc-temp");
+  if (sample && typeof sample.getTotalLength === "function") {
+    state.arcLength = sample.getTotalLength();
+  }
+  ["arc-temp", "arc-humidity", "arc-soil", "arc-water"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.style.strokeDasharray = `${state.arcLength}`;
+    el.style.strokeDashoffset = `${state.arcLength}`;
+  });
 }
 
-function setBar(prefix, val, target, minVal, maxVal, lo, hi) {
-  const span = Math.max(hi - lo, 1);
-  const pct = (v) => clamp(((v - lo) / span) * 100, 0, 100);
-  const safe = $(`${prefix}-safe-zone`);
-  const left = pct(minVal);
-  const right = pct(maxVal);
-  safe.style.left = `${left}%`;
-  safe.style.width = `${Math.max(right - left, 2)}%`;
-  $(`${prefix}-target-pin`).style.left = `${pct(target)}%`;
-  $(`${prefix}-current-pin`).style.left = `${pct(val)}%`;
+function setGauge(arcId, value, minVal, maxVal, alertObj) {
+  const el = $(arcId);
+  if (!el) return;
+  const pct = clamp((value - minVal) / Math.max(maxVal - minVal, 1), 0, 1);
+  el.style.strokeDashoffset = `${state.arcLength * (1 - pct)}`;
+  el.classList.remove("alert-warn", "alert-crit");
+  if (alertObj && alertObj.active) {
+    el.classList.add(alertObj.severity === "CRITICAL" ? "alert-crit" : "alert-warn");
+  }
+}
+
+function paintSliderTrack(sliderId) {
+  const el = $(sliderId);
+  if (!el) return;
+  const min = parseFloat(el.min) || 0;
+  const max = parseFloat(el.max) || 100;
+  const val = parseFloat(el.value) || 0;
+  const pct = clamp(((val - min) / Math.max(max - min, 1)) * 100, 0, 100);
+  const color = SLIDER_COLORS[sliderId] || "#1a3ee0";
+  el.style.background = `linear-gradient(to right, ${color} 0%, ${color} ${pct}%, #e4e8f0 ${pct}%, #e4e8f0 100%)`;
+}
+
+function setCircle(id, isOn) {
+  const el = $(id);
+  if (!el) return;
+  el.classList.toggle("on", Boolean(isOn));
+  el.classList.toggle("off", !isOn);
+  el.textContent = isOn ? "ON" : "OFF";
+}
+
+function updateBannersVisibility() {
+  const onGrid = state.activeTab === "grid";
+  const snap = state.latestSnapshot;
+  if (onGrid || !snap) {
+    $("inactive-banner").classList.add("hidden");
+    $("alert-banner").classList.add("hidden");
+    return;
+  }
+  const health = snap.sensor_health || { display_paused: false };
+  const isPaused = Boolean(health.display_paused);
+  $("inactive-banner").classList.toggle("hidden", !isPaused);
+
+  const analysis = snap.analysis || {};
+  const activeAlerts = ["temperature", "humidity", "soil_moisture", "water_level"]
+    .map((k) => analysis[k] && analysis[k].alert)
+    .filter((a) => a && a.active);
+  $("alert-banner").classList.toggle("hidden", !(activeAlerts.length > 0 && !isPaused));
 }
 
 function switchTab(tabName) {
   state.activeTab = tabName;
-  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tabName));
-  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+  document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `tab-${tabName}`));
+  updateBannersVisibility();
   if (tabName === "trends" && state.latestHistory && state.latestSnapshot) {
     renderCharts(state.latestHistory, state.latestSnapshot.settings);
   }
 }
 
+function renderSetsUI(sets, unassigned) {
+  state.sets = sets || [];
+
+  // Header Set Selector
+  const sel = $("set-selector");
+  const prevVal = state.activeDeviceId || sel.value;
+  sel.innerHTML = state.sets
+    .map((s) => {
+      const label = s.position_name ? s.position_name : `Unassigned (${s.device_id.slice(-4)})`;
+      return `<option value="${s.device_id}">${label}</option>`;
+    })
+    .join("");
+  if (state.sets.some((s) => s.device_id === prevVal)) {
+    sel.value = prevVal;
+    state.activeDeviceId = prevVal;
+  } else if (state.sets.length > 0) {
+    sel.value = state.sets[0].device_id;
+    state.activeDeviceId = state.sets[0].device_id;
+  }
+
+  // Unassigned badge on Grid tab
+  const uCount = (unassigned || []).length;
+  const uBadge = $("tab-unassigned-count");
+  uBadge.textContent = uCount;
+  uBadge.classList.toggle("hidden", uCount === 0);
+
+  // Unassigned list inside Grid tab
+  const uStrip = $("unassigned-strip");
+  uStrip.classList.toggle("hidden", uCount === 0);
+  if (uCount > 0) {
+    $("unassigned-list").innerHTML = unassigned
+      .map((u) => {
+        const preview = u.temperature != null ? `${u.temperature}°C · ${u.soil_moisture ?? "--"}% dirt` : "Waiting for data";
+        return `
+          <div class="unassigned-row">
+            <div><strong>${u.device_id}</strong> <span style="color:#64748b">· ${preview}</span></div>
+            <button class="btn-blue" type="button" data-assign-dev="${u.device_id}">Assign Position</button>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  // Visual 3x3 Grid Map (0-2, a-c) with exact color states:
+  // Empty = White | Inactive = Gray | Warning = Red | Normal = Green
+  const byPos = {};
+  const extraSets = [];
+  state.sets.forEach((s) => {
+    if (!s.position_name) return;
+    byPos[s.position_name] = s;
+    if (!GRID_ROWS.includes(s.grid_row) || !GRID_COLS.includes(s.grid_col)) {
+      extraSets.push(s);
+    }
+  });
+
+  const renderOccupiedCell = (pos, s) => {
+    const isSel = s.device_id === state.activeDeviceId;
+    const gState = s.grid_state || (s.inactive ? "inactive" : (s.has_warning ? "warning" : "normal"));
+    const stateLabel = gState === "inactive" ? "Inactive" : (gState === "warning" ? "Warning" : "Normal");
+    const stats = `${s.temperature != null ? s.temperature.toFixed(1) + "°C" : "--"} · ${s.soil_moisture != null ? s.soil_moisture.toFixed(0) + "% dirt" : "--"}`;
+    const footText = gState === "inactive"
+      ? (s.last_seen_text ? `${s.last_seen_text} ago` : "Paused")
+      : (s.add_water_active ? "Add Water ON" : "OK");
+    return `
+      <div class="grid-cell occupied state-${gState} ${isSel ? "selected" : ""}" data-select-dev="${s.device_id}">
+        <div class="cell-top">
+          <span class="cell-pos">${pos}</span>
+          <span class="cell-status">${stateLabel}</span>
+        </div>
+        <div class="cell-stats">${stats}</div>
+        <div class="cell-foot">
+          <span>${footText}</span>
+          <button class="cell-move-btn" type="button" data-move-dev="${s.device_id}">Move</button>
+        </div>
+      </div>
+    `;
+  };
+
+  const cells = [];
+  for (const r of GRID_ROWS) {
+    for (const c of GRID_COLS) {
+      const pos = `${r}${c}`;
+      const s = byPos[pos];
+      if (s) {
+        cells.push(renderOccupiedCell(pos, s));
+      } else {
+        cells.push(`
+          <div class="grid-cell state-empty">
+            <div class="cell-top"><span class="cell-pos">${pos}</span></div>
+            <div class="cell-stats">Empty</div>
+          </div>
+        `);
+      }
+    }
+  }
+
+  extraSets.forEach((s) => cells.push(renderOccupiedCell(s.position_name, s)));
+
+  $("grid-map").innerHTML = cells.join("");
+
+  // Auto-prompt modal if a brand-new unassigned ESP32 appears!
+  if (uCount > 0 && $("assign-modal").classList.contains("hidden")) {
+    const firstNew = unassigned.find((u) => !state.dismissedPromptIds.has(u.device_id));
+    if (firstNew) {
+      openAssignModal(firstNew.device_id);
+    }
+  }
+}
+
+function openAssignModal(deviceId) {
+  state.modalDeviceId = deviceId;
+  const info = state.sets.find((s) => s.device_id === deviceId);
+  $("modal-device-id").textContent = deviceId;
+  $("modal-preview").textContent =
+    info && info.temperature != null ? `(${info.temperature}°C, ${info.soil_moisture ?? "--"}% dirt)` : "";
+  $("modal-error").textContent = "";
+
+  // Find occupied positions (excluding this board itself if moving)
+  const taken = new Set(
+    state.sets.filter((s) => s.position_name && s.device_id !== deviceId).map((s) => s.position_name)
+  );
+
+  // Pick default free cell
+  let defaultRow = info && info.grid_row != null ? info.grid_row : 0;
+  let defaultCol = info && info.grid_col ? info.grid_col : "a";
+  if (taken.has(`${defaultRow}${defaultCol}`)) {
+    outer: for (const r of GRID_ROWS) {
+      for (const c of GRID_COLS) {
+        if (!taken.has(`${r}${c}`)) {
+          defaultRow = r;
+          defaultCol = c;
+          break outer;
+        }
+      }
+    }
+  }
+
+  $("pick-row").value = defaultRow;
+  $("pick-col").value = defaultCol;
+  renderPickerGrid(taken);
+  syncPickerPreview();
+  $("assign-modal").classList.remove("hidden");
+}
+
+function renderPickerGrid(taken) {
+  const currPos = `${$("pick-row").value}${($("pick-col").value || "").trim().toLowerCase()}`;
+  const html = [];
+  for (const r of GRID_ROWS) {
+    for (const c of GRID_COLS) {
+      const pos = `${r}${c}`;
+      const isTaken = taken.has(pos);
+      const isChosen = pos === currPos && !isTaken;
+      html.push(
+        `<button type="button" class="pick-cell ${isChosen ? "chosen" : ""}" data-pick-row="${r}" data-pick-col="${c}" ${
+          isTaken ? "disabled" : ""
+        }>${pos}</button>`
+      );
+    }
+  }
+  $("modal-grid-picker").innerHTML = html.join("");
+}
+
+function syncPickerPreview() {
+  const r = $("pick-row").value;
+  const c = ($("pick-col").value || "").trim().toLowerCase();
+  const pos = `${r}${c}`;
+  $("pick-name-preview").textContent = pos;
+  $("btn-modal-confirm").textContent = `Confirm (${pos})`;
+  $("modal-grid-picker").querySelectorAll(".pick-cell").forEach((b) => {
+    b.classList.toggle("chosen", `${b.dataset.pickRow}${b.dataset.pickCol}` === pos && !b.disabled);
+  });
+}
+
+function closeAssignModal(markDismissed = false) {
+  if (markDismissed && state.modalDeviceId) {
+    state.dismissedPromptIds.add(state.modalDeviceId);
+  }
+  state.modalDeviceId = null;
+  $("assign-modal").classList.add("hidden");
+}
+
+async function confirmAssignPosition() {
+  if (!state.modalDeviceId) return;
+  const row = parseInt($("pick-row").value, 10);
+  const col = ($("pick-col").value || "").trim().toLowerCase();
+  const btn = $("btn-modal-confirm");
+  btn.disabled = true;
+  btn.textContent = "Saving...";
+  $("modal-error").textContent = "";
+
+  try {
+    const res = await fetch("/api/sets/assign", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: state.modalDeviceId, grid_row: row, grid_col: col }),
+    }).then((r) => r.json());
+
+    if (!res.ok) {
+      $("modal-error").textContent = res.error || "Could not assign position";
+      return;
+    }
+
+    const assignedDev = state.modalDeviceId;
+    state.dismissedPromptIds.delete(assignedDev);
+    state.activeDeviceId = assignedDev;
+    state.settingsLoadedFor = null;
+    closeAssignModal(false);
+    await fetchAll();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function renderSnapshot(snapshot, unackAlerts) {
   state.latestSnapshot = snapshot;
-  const { settings, analysis, sim_enabled, server_time, sensor_health } = snapshot;
-  const health = sensor_health || { display_paused: false, any_inactive: false, per_sensor: {} };
-  const isPaused = Boolean(health.display_paused && !sim_enabled);
+  const { settings, analysis, sensor_health, set_info } = snapshot;
+  const health = sensor_health || { display_paused: false };
+  const isPaused = Boolean(health.display_paused);
+  const setLabel = (set_info && set_info.position_name) || snapshot.device_id;
 
-  $("last-sync").textContent = isPaused
-    ? `Paused (last data ${health.last_seen_text || "--"} ago)`
-    : ((server_time || "").slice(11, 19) || "--:--:--");
-  $("db-dot").className = isPaused ? "dot warn" : "dot online";
-  $("db-status-text").textContent = isPaused
-    ? "Sensors Inactive · Display Paused"
-    : "Layerbase PostgreSQL";
+  $("limits-set-label").textContent = setLabel;
 
-  // Inactive Sensor Banner & Trends Paused State
-  $("inactive-banner").classList.toggle("hidden", !isPaused);
+  const dot = $("db-dot");
+  dot.className = isPaused ? "live-dot warn" : "live-dot online";
+  dot.title = isPaused ? `${setLabel}: Sensors Inactive — Display Paused` : `${setLabel}: Layerbase Live DB`;
+
   if (isPaused) {
-    $("inactive-banner-msg").textContent = health.message;
+    $("inactive-banner-msg").textContent = `[${setLabel}] Sensors inactive (${health.last_seen_text || "--"} ago) — display paused`;
   }
-  $("trends-paused-note").classList.toggle("hidden", !isPaused);
   $("charts-grid").classList.toggle("paused", isPaused);
 
-  const headerTag = $("header-mode-tag");
-  if (headerTag) {
-    headerTag.textContent = isPaused ? "Live DB · Paused" : "Live DB";
-    headerTag.classList.toggle("paused", isPaused);
-  }
-  $("mode-pill").textContent = isPaused ? "Display Paused" : "Live DB";
-  $("mode-pill").className = `pill ${isPaused ? "warn" : "neutral"}`;
-
-  const autoOn = Boolean(settings.auto_control_enabled);
-  $("btn-auto-toggle").className = `auto-btn ${autoOn ? "on" : "off"}`;
-  $("auto-toggle-label").textContent = autoOn ? "Auto: ON" : "Auto: PAUSED";
-
-  // Alert Strip & Tab Badge
-  const activeAlerts = ["water_level", "soil_moisture", "temperature", "humidity"]
+  // Alert badge & compact bar
+  const activeAlerts = ["temperature", "humidity", "soil_moisture", "water_level"]
     .map((k) => analysis[k] && analysis[k].alert)
     .filter((a) => a && a.active);
   const unackCount = (unackAlerts || []).length;
-  const tabBadge = $("tab-alert-count");
-  tabBadge.textContent = unackCount;
-  tabBadge.classList.toggle("hidden", unackCount === 0);
+  const badge = $("tab-alert-count");
+  badge.textContent = unackCount;
+  badge.classList.toggle("hidden", unackCount === 0);
 
-  const banner = $("alert-banner");
   if (activeAlerts.length > 0 && !isPaused) {
-    banner.classList.remove("hidden");
-    $("alert-banner-list").innerHTML = activeAlerts
-      .map((a) => `<span><strong>${a.severity}:</strong> ${a.message}</span>`)
-      .join(" &nbsp;·&nbsp; ");
-  } else {
-    banner.classList.add("hidden");
+    $("alert-banner-list").textContent = activeAlerts.map((a) => a.message).join(" · ");
   }
+  updateBannersVisibility();
 
-  // 1. Water Level
-  const w = analysis.water_level;
-  if (w) {
-    const wPaused = Boolean(w.inactive);
-    $("card-water").classList.toggle("paused", wPaused);
-    $("water-current").textContent = Math.round(w.current);
-    $("water-pct-display").textContent = `${w.current_percent}%`;
-    $("water-target-val").textContent = Math.round(w.target);
-    $("water-range-val").textContent = `${Math.round(w.min)}–${Math.round(w.max)}`;
-    const badge = $("water-status-badge");
-    badge.textContent = wPaused ? "INACTIVE" : (w.alert.active ? w.alert.severity : w.status.replace("_", " "));
-    badge.className = `pill ${pillClass(w)}`;
-
-    const foot = $("water-actuator-chip");
-    if (wPaused) {
-      foot.textContent = "Paused · Sensor inactive";
-      foot.classList.remove("running");
-    } else if (w.action === "INCREASE") {
-      foot.textContent = `Water Pump · ${w.intensity_percent}% (~${w.metrics.flow_rate_ml_min} ml/min)`;
-      foot.classList.add("running");
-    } else if (w.action === "DECREASE") {
-      foot.textContent = `Drain Valve · ${w.intensity_percent}% (~${w.metrics.flow_rate_ml_min} ml/min)`;
-      foot.classList.add("running");
-    } else {
-      foot.textContent = w.status === "PAUSED" ? "Paused" : "On Target · Idle";
-      foot.classList.remove("running");
-    }
-    setBar("water", w.current, w.target, w.min, w.max, 0, settings.water_sensor_max || 2000);
-    $("reason-water").textContent = w.reason;
-  }
-
-  // 2. Dirt Moisture (%)
-  const s = analysis.soil_moisture;
-  if (s) {
-    const sPaused = Boolean(s.inactive);
-    $("card-soil").classList.toggle("paused", sPaused);
-    $("soil-current").textContent = s.current.toFixed(1);
-    $("soil-raw-display").textContent = `${s.current_raw} raw`;
-    $("soil-target-val").textContent = Math.round(s.target);
-    $("soil-range-val").textContent = `${Math.round(s.min)}–${Math.round(s.max)}%`;
-    const badge = $("soil-status-badge");
-    badge.textContent = sPaused ? "INACTIVE" : (s.alert.active ? s.alert.severity : s.status.replace("_", " "));
-    badge.className = `pill ${pillClass(s)}`;
-
-    const foot = $("soil-actuator-chip");
-    if (sPaused) {
-      foot.textContent = "Paused · Sensor inactive";
-      foot.classList.remove("running");
-    } else if (s.action === "INCREASE") {
-      foot.textContent = `Drip Irrigation · ${s.intensity_percent}% (~${s.metrics.flow_rate_ml_min} ml/min)`;
-      foot.classList.add("running");
-    } else if (s.action === "DECREASE") {
-      foot.textContent = `Soil Aeration · ${s.intensity_percent}%`;
-      foot.classList.add("running");
-    } else {
-      foot.textContent = s.status === "PAUSED" ? "Paused" : "On Target · Idle";
-      foot.classList.remove("running");
-    }
-    setBar("soil", s.current, s.target, s.min, s.max, 0, 100);
-    $("reason-soil").textContent = s.reason;
-  }
-
-  // 3. Temperature
+  // 1. Temperature Gauge
   const t = analysis.temperature;
   if (t) {
-    const tPaused = Boolean(t.inactive);
-    $("card-temp").classList.toggle("paused", tPaused);
+    $("card-temp").classList.toggle("paused", Boolean(t.inactive));
     $("temp-current").textContent = t.current.toFixed(1);
-    $("temp-target-val").textContent = t.target.toFixed(1);
-    $("temp-range-val").textContent = `${t.min.toFixed(0)}–${t.max.toFixed(0)}°C`;
-    const badge = $("temp-status-badge");
-    badge.textContent = tPaused ? "INACTIVE" : (t.alert.active ? t.alert.severity : t.status.replace("_", " "));
-    badge.className = `pill ${pillClass(t)}`;
-
-    const foot = $("temp-actuator-chip");
-    if (tPaused) {
-      foot.textContent = "Paused · Sensor inactive";
-      foot.classList.remove("running");
-    } else if (t.action === "DECREASE") {
-      foot.textContent = `Cooling Fan · ${t.intensity_percent}% (${t.metrics.fan_rpm} RPM)`;
-      foot.classList.add("running");
-    } else if (t.action === "INCREASE") {
-      foot.textContent = `Heater · ${t.intensity_percent}% duty`;
-      foot.classList.add("running");
-    } else {
-      foot.textContent = t.status === "PAUSED" ? "Paused" : "On Target · Idle";
-      foot.classList.remove("running");
-    }
-    setBar("temp", t.current, t.target, t.min, t.max, 10, 45);
-    $("reason-temp").textContent = t.reason;
+    setGauge("arc-temp", t.current, 0, 50, t.alert);
+  } else {
+    $("card-temp").classList.add("paused");
+    $("temp-current").textContent = "--";
+    setGauge("arc-temp", 0, 0, 50, null);
   }
 
-  // 4. Humidity
+  // 2. Humidity Gauge
   const h = analysis.humidity;
   if (h) {
-    const hPaused = Boolean(h.inactive);
-    $("card-humidity").classList.toggle("paused", hPaused);
+    $("card-humidity").classList.toggle("paused", Boolean(h.inactive));
     $("humidity-current").textContent = h.current.toFixed(1);
-    $("humidity-target-val").textContent = h.target.toFixed(1);
-    $("humidity-range-val").textContent = `${h.min.toFixed(0)}–${h.max.toFixed(0)}%`;
-    const badge = $("humidity-status-badge");
-    badge.textContent = hPaused ? "INACTIVE" : (h.alert.active ? h.alert.severity : h.status.replace("_", " "));
-    badge.className = `pill ${pillClass(h)}`;
-
-    const foot = $("humidity-actuator-chip");
-    if (hPaused) {
-      foot.textContent = "Paused · Sensor inactive";
-      foot.classList.remove("running");
-    } else if (h.action === "INCREASE") {
-      foot.textContent = `Mist Humidifier · ${h.intensity_percent}%`;
-      foot.classList.add("running");
-    } else if (h.action === "DECREASE") {
-      foot.textContent = `Dehumidifier · ${h.intensity_percent}%`;
-      foot.classList.add("running");
-    } else {
-      foot.textContent = h.status === "PAUSED" ? "Paused" : "On Target · Idle";
-      foot.classList.remove("running");
-    }
-    setBar("humidity", h.current, h.target, h.min, h.max, 0, 100);
-    $("reason-humidity").textContent = h.reason;
+    setGauge("arc-humidity", h.current, 0, 100, h.alert);
+  } else {
+    $("card-humidity").classList.add("paused");
+    $("humidity-current").textContent = "--";
+    setGauge("arc-humidity", 0, 0, 100, null);
   }
 
-  if (!state.settingsLoaded || !state.formDirty) {
-    populateForm(settings);
-    state.settingsLoaded = true;
+  // 3. Dirt Moisture Gauge
+  const s = analysis.soil_moisture;
+  if (s) {
+    $("card-soil").classList.toggle("paused", Boolean(s.inactive));
+    $("soil-current").textContent = s.current.toFixed(1);
+    setGauge("arc-soil", s.current, 0, 100, s.alert);
+  } else {
+    $("card-soil").classList.add("paused");
+    $("soil-current").textContent = "--";
+    setGauge("arc-soil", 0, 0, 100, null);
+  }
+
+  // 4. Water Level Gauge (%)
+  const w = analysis.water_level;
+  if (w) {
+    $("card-water").classList.toggle("paused", Boolean(w.inactive));
+    $("water-current").textContent = w.current_percent.toFixed(0);
+    setGauge("arc-water", w.current_percent, 0, 100, w.alert);
+  } else {
+    $("card-water").classList.add("paused");
+    $("water-current").textContent = "--";
+    setGauge("arc-water", 0, 0, 100, null);
+  }
+
+  // Auto Mode & Single Relay (Add Water) Circles
+  setCircle("btn-auto-toggle", Boolean(settings.auto_control_enabled));
+  const relay = snapshot.add_water_relay || { active: false };
+  setCircle("ind-add-water", Boolean(relay.active) && !isPaused);
+
+  // Sync sliders when user isn't dragging
+  if (!state.sliderDragging) {
+    $("temp_target_slider").value = settings.temp_target;
+    $("val-temp").textContent = `${Number(settings.temp_target).toFixed(0)}°C`;
+
+    $("humidity_target_slider").value = settings.humidity_target;
+    $("val-humidity").textContent = `${Number(settings.humidity_target).toFixed(0)}%`;
+
+    $("soil_target_slider").value = settings.soil_target;
+    $("val-soil").textContent = `${Math.round(settings.soil_target)}%`;
+
+    const wMax = Math.max(Number(settings.water_sensor_max) || 2000, 1);
+    const wTargetPct = Math.round(clamp((Number(settings.water_target) / wMax) * 100, 0, 100));
+    $("water_target_slider").value = wTargetPct;
+    $("val-water").textContent = `${wTargetPct}%`;
+
+    Object.keys(SLIDER_COLORS).forEach(paintSliderTrack);
+  }
+
+  // Sync limits form for current device
+  if (state.settingsLoadedFor !== snapshot.device_id || !state.limitsDirty) {
+    const keys = [
+      "temp_min", "temp_max", "temp_tolerance",
+      "humidity_min", "humidity_max", "humidity_tolerance",
+      "soil_min", "soil_max", "soil_dry_raw", "soil_wet_raw",
+      "water_min", "water_max", "water_tolerance", "water_sensor_max",
+      "sensor_timeout_seconds",
+    ];
+    keys.forEach((k) => { if ($(k) && settings[k] !== undefined) $(k).value = settings[k]; });
+    state.settingsLoadedFor = snapshot.device_id;
   }
 }
 
-function populateForm(s) {
-  const keys = [
-    "water_target", "water_min", "water_max", "water_tolerance", "water_sensor_max",
-    "soil_target", "soil_min", "soil_max", "soil_tolerance", "soil_dry_raw", "soil_wet_raw",
-    "temp_target", "temp_min", "temp_max", "temp_tolerance",
-    "humidity_target", "humidity_min", "humidity_max", "humidity_tolerance",
-    "sensor_timeout_seconds",
-  ];
-  for (const k of keys) {
-    if ($(k) && s[k] !== undefined) $(k).value = s[k];
-  }
-  $("water_target_slider").max = s.water_sensor_max || 2000;
-  $("water_target_slider").value = s.water_target;
-  $("soil_target_slider").value = s.soil_target;
-  $("temp_target_slider").value = s.temp_target;
-  $("humidity_target_slider").value = s.humidity_target;
-  updatePctHints();
-}
-
-function updatePctHints() {
-  const wMax = Math.max(parseFloat($("water_sensor_max").value) || 2000, 1);
-  const wPct = clamp(((parseFloat($("water_target").value) || 0) / wMax) * 100, 0, 100).toFixed(0);
-  $("form-water-pct-hint").textContent = `${wPct}%`;
-  $("water_target_slider").max = wMax;
-
-  const dry = parseInt($("soil_dry_raw").value, 10) || 2500;
-  const wet = parseInt($("soil_wet_raw").value, 10) || 1050;
-  $("form-soil-calib-hint").textContent = `Dry ${dry} · Wet ${wet}`;
-}
-
+/* Light-themed Canvas Trend Charts */
 function drawChart(canvasId, points, color, targetVal, minVal, maxVal) {
   const canvas = $(canvasId);
   if (!canvas) return;
@@ -279,7 +437,7 @@ function drawChart(canvasId, points, color, targetVal, minVal, maxVal) {
 
   const dpr = window.devicePixelRatio || 1;
   const w = rect.width;
-  const h = 180;
+  const h = 170;
   canvas.width = w * dpr;
   canvas.height = h * dpr;
 
@@ -287,14 +445,14 @@ function drawChart(canvasId, points, color, targetVal, minVal, maxVal) {
   ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, w, h);
 
-  const pad = { top: 14, right: 14, bottom: 24, left: 42 };
+  const pad = { top: 12, right: 12, bottom: 22, left: 38 };
   const pw = w - pad.left - pad.right;
   const ph = h - pad.top - pad.bottom;
 
   if (!points || points.length === 0) {
-    ctx.fillStyle = "#8b9bb4";
+    ctx.fillStyle = "#64748b";
     ctx.font = "12px Inter, sans-serif";
-    ctx.fillText("No readings yet", pad.left + 8, h / 2);
+    ctx.fillText("No readings", pad.left + 8, h / 2);
     return;
   }
 
@@ -309,9 +467,9 @@ function drawChart(canvasId, points, color, targetVal, minVal, maxVal) {
   const xAt = (i) => pad.left + (points.length === 1 ? pw / 2 : (i / (points.length - 1)) * pw);
   const yAt = (v) => pad.top + ph - ((v - yMin) / Math.max(yMax - yMin, 1)) * ph;
 
-  ctx.strokeStyle = "rgba(148,163,184,0.12)";
-  ctx.fillStyle = "#8b9bb4";
-  ctx.font = "11px Inter, sans-serif";
+  ctx.strokeStyle = "#e2e8f0";
+  ctx.fillStyle = "#64748b";
+  ctx.font = "10px Inter, sans-serif";
   for (let i = 0; i <= 4; i++) {
     const val = yMin + ((yMax - yMin) * i) / 4;
     const y = yAt(val);
@@ -319,16 +477,16 @@ function drawChart(canvasId, points, color, targetVal, minVal, maxVal) {
     ctx.moveTo(pad.left, y);
     ctx.lineTo(w - pad.right, y);
     ctx.stroke();
-    ctx.fillText(`${Math.round(val * 10) / 10}`, 4, y + 4);
+    ctx.fillText(`${Math.round(val * 10) / 10}`, 4, y + 3);
   }
 
-  const refLine = (v, stroke) => {
+  const ref = (v, stroke) => {
     if (v === null || v === undefined) return;
     const y = yAt(v);
     ctx.save();
-    ctx.setLineDash([5, 4]);
+    ctx.setLineDash([4, 4]);
     ctx.strokeStyle = stroke;
-    ctx.lineWidth = 1.3;
+    ctx.lineWidth = 1.2;
     ctx.beginPath();
     ctx.moveTo(pad.left, y);
     ctx.lineTo(w - pad.right, y);
@@ -336,9 +494,9 @@ function drawChart(canvasId, points, color, targetVal, minVal, maxVal) {
     ctx.restore();
   };
 
-  refLine(minVal, "rgba(239, 68, 68, 0.65)");
-  refLine(maxVal, "rgba(239, 68, 68, 0.65)");
-  refLine(targetVal, "#fde047");
+  ref(minVal, "rgba(220, 38, 38, 0.5)");
+  ref(maxVal, "rgba(220, 38, 38, 0.5)");
+  ref(targetVal, "#1538b8");
 
   ctx.strokeStyle = color;
   ctx.lineWidth = 2.2;
@@ -351,46 +509,35 @@ function drawChart(canvasId, points, color, targetVal, minVal, maxVal) {
   });
   ctx.stroke();
 
-  const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + ph);
-  grad.addColorStop(0, color + "2e");
-  grad.addColorStop(1, color + "00");
-  ctx.lineTo(xAt(points.length - 1), pad.top + ph);
-  ctx.lineTo(xAt(0), pad.top + ph);
-  ctx.closePath();
-  ctx.fillStyle = grad;
-  ctx.fill();
-
-  ctx.fillStyle = "#8b9bb4";
-  ctx.font = "10px Inter, sans-serif";
+  ctx.fillStyle = "#64748b";
   ctx.fillText((points[0].t || "").slice(11, 19), pad.left, h - 6);
   ctx.fillText((points[points.length - 1].t || "").slice(11, 19), w - pad.right - 44, h - 6);
 }
 
 function renderCharts(hist, s) {
-  drawChart("chart-water", (hist.water_level || []).map((r) => ({ v: r.water_level_raw, t: r.recorded_at })), "#38bdf8", s.water_target, s.water_min, s.water_max);
-  drawChart("chart-soil", (hist.soil_moisture || []).map((r) => ({ v: r.soil_moisture_pct, t: r.recorded_at })), "#f59e0b", s.soil_target, s.soil_min, s.soil_max);
-  drawChart("chart-temp", (hist.dht11 || []).map((r) => ({ v: r.temperature, t: r.recorded_at })), "#fb7185", s.temp_target, s.temp_min, s.temp_max);
-  drawChart("chart-humidity", (hist.dht11 || []).map((r) => ({ v: r.humidity, t: r.recorded_at })), "#34d399", s.humidity_target, s.humidity_min, s.humidity_max);
+  const wMax = Math.max(Number(s.water_sensor_max) || 2000, 1);
+  const wPct = (v) => clamp((v / wMax) * 100, 0, 100);
+  drawChart("chart-temp", (hist.dht11 || []).map((r) => ({ v: r.temperature, t: r.recorded_at })), "#f59e0b", s.temp_target, s.temp_min, s.temp_max);
+  drawChart("chart-humidity", (hist.dht11 || []).map((r) => ({ v: r.humidity, t: r.recorded_at })), "#d946ef", s.humidity_target, s.humidity_min, s.humidity_max);
+  drawChart("chart-soil", (hist.soil_moisture || []).map((r) => ({ v: r.soil_moisture_pct, t: r.recorded_at })), "#10b981", s.soil_target, s.soil_min, s.soil_max);
+  drawChart("chart-water", (hist.water_level || []).map((r) => ({ v: wPct(r.water_level_raw), t: r.recorded_at })), "#2563eb", wPct(s.water_target), wPct(s.water_min), wPct(s.water_max));
 }
 
 function renderActionLogs(rows) {
   const tbody = $("action-logs-body");
   if (!rows || rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="5" class="empty">No actions logged yet.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="4" class="empty">No actions</td></tr>';
     return;
   }
   tbody.innerHTML = rows
     .map((r) => {
       const cls = r.action === "HOLD" ? "ok" : "active";
-      return `
-        <tr>
-          <td style="white-space:nowrap">${r.created_at.slice(11, 19)}</td>
-          <td><strong>${r.actuator.replace("_", " ")}</strong></td>
-          <td><span class="pill ${cls}">${r.action} ${r.intensity_percent}%</span></td>
-          <td style="white-space:nowrap">${r.current_value} → ${r.target_value}</td>
-          <td>${r.reason}</td>
-        </tr>
-      `;
+      return `<tr>
+        <td style="white-space:nowrap">${r.created_at.slice(11, 19)}</td>
+        <td>${r.actuator.replace("_", " ")}</td>
+        <td><span class="tag ${cls}">${r.action} ${r.intensity_percent}%</span></td>
+        <td style="white-space:nowrap">${r.current_value} → ${r.target_value}</td>
+      </tr>`;
     })
     .join("");
 }
@@ -398,42 +545,43 @@ function renderActionLogs(rows) {
 function renderAlertLogs(rows) {
   const tbody = $("alert-logs-body");
   if (!rows || rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="4" class="empty">No alerts yet.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="4" class="empty">No alerts</td></tr>';
     return;
   }
   tbody.innerHTML = rows
     .map((r) => {
       const cls = r.severity === "CRITICAL" ? "crit" : r.severity === "WARNING" ? "warn" : "ok";
-      const status = r.acknowledged
-        ? '<span class="ack-done">Acked</span>'
-        : `<button class="ack-btn" data-ack-id="${r.id}" type="button">Ack</button>`;
-      return `
-        <tr>
-          <td style="white-space:nowrap">${r.created_at.slice(11, 19)}</td>
-          <td><span class="pill ${cls}">${r.severity}</span></td>
-          <td>${r.message}</td>
-          <td>${status}</td>
-        </tr>
-      `;
+      const ack = r.acknowledged ? "Acked" : `<button class="btn-outline" data-ack-id="${r.id}" type="button">Ack</button>`;
+      return `<tr>
+        <td style="white-space:nowrap">${r.created_at.slice(11, 19)}</td>
+        <td><span class="tag ${cls}">${r.severity}</span></td>
+        <td>${r.message}</td>
+        <td>${ack}</td>
+      </tr>`;
     })
     .join("");
 }
 
 async function fetchAll() {
   try {
+    const devParam = state.activeDeviceId ? `device_id=${encodeURIComponent(state.activeDeviceId)}` : "";
     const paramFilter = $("action-filter").value;
-    const actionUrl = paramFilter
-      ? `/api/logs/actions?limit=40&parameter=${encodeURIComponent(paramFilter)}`
-      : "/api/logs/actions?limit=40";
+    const actionQs = [devParam, "limit=35", paramFilter ? `parameter=${encodeURIComponent(paramFilter)}` : ""]
+      .filter(Boolean)
+      .join("&");
 
     const [stateRes, histRes, actionRes, alertRes] = await Promise.all([
-      fetch("/api/state").then((r) => r.json()),
-      fetch("/api/history?limit=60").then((r) => r.json()),
-      fetch(actionUrl).then((r) => r.json()),
-      fetch("/api/logs/alerts?limit=40").then((r) => r.json()),
+      fetch(`/api/state${devParam ? "?" + devParam : ""}`).then((r) => r.json()),
+      fetch(`/api/history?limit=60${devParam ? "&" + devParam : ""}`).then((r) => r.json()),
+      fetch(`/api/logs/actions?${actionQs}`).then((r) => r.json()),
+      fetch(`/api/logs/alerts?limit=35${devParam ? "&" + devParam : ""}`).then((r) => r.json()),
     ]);
 
-    if (stateRes.ok) renderSnapshot(stateRes.data, stateRes.unacknowledged_alerts);
+    if (stateRes.ok) {
+      if (!state.activeDeviceId) state.activeDeviceId = stateRes.data.device_id;
+      renderSetsUI(stateRes.sets || [], stateRes.unassigned || []);
+      renderSnapshot(stateRes.data, stateRes.unacknowledged_alerts);
+    }
     if (histRes.ok) {
       state.latestHistory = histRes.data;
       if (state.activeTab === "trends" && stateRes.ok) {
@@ -443,115 +591,173 @@ async function fetchAll() {
     if (actionRes.ok) renderActionLogs(actionRes.data);
     if (alertRes.ok) renderAlertLogs(alertRes.data);
   } catch (err) {
-    $("db-dot").className = "dot offline";
-    $("db-status-text").textContent = "Reconnecting...";
+    $("db-dot").className = "live-dot offline";
   }
 }
 
-async function saveSettings(e) {
+let sliderSaveTimer = null;
+function scheduleTargetSave() {
+  clearTimeout(sliderSaveTimer);
+  $("save-toast").textContent = "Saving...";
+  sliderSaveTimer = setTimeout(async () => {
+    const settings = state.latestSnapshot ? state.latestSnapshot.settings : { water_sensor_max: 2000 };
+    const wMax = Math.max(Number(settings.water_sensor_max) || 2000, 1);
+    const wTargetRaw = Math.round((parseFloat($("water_target_slider").value) / 100) * wMax);
+
+    const payload = {
+      device_id: state.activeDeviceId,
+      temp_target: parseFloat($("temp_target_slider").value),
+      humidity_target: parseFloat($("humidity_target_slider").value),
+      soil_target: parseInt($("soil_target_slider").value, 10),
+      water_target: wTargetRaw,
+    };
+
+    try {
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }).then((r) => r.json());
+      $("save-toast").textContent = res.ok ? "Saved" : (res.error || "Save error");
+      setTimeout(() => { if ($("save-toast").textContent === "Saved") $("save-toast").textContent = ""; }, 2000);
+      await fetchAll();
+    } finally {
+      state.sliderDragging = false;
+    }
+  }, 350);
+}
+
+async function saveLimits(e) {
   e.preventDefault();
-  const btn = $("btn-save");
-  const fb = $("save-feedback");
-  btn.disabled = true;
-  fb.className = "save-feedback";
+  const fb = $("limits-feedback");
+  fb.className = "limits-feedback";
   fb.textContent = "Saving...";
 
   const payload = {
-    water_target: parseInt($("water_target").value, 10),
+    device_id: state.activeDeviceId,
+    temp_min: parseFloat($("temp_min").value),
+    temp_max: parseFloat($("temp_max").value),
+    temp_tolerance: parseFloat($("temp_tolerance").value),
+    humidity_min: parseFloat($("humidity_min").value),
+    humidity_max: parseFloat($("humidity_max").value),
+    humidity_tolerance: parseFloat($("humidity_tolerance").value),
+    soil_min: parseInt($("soil_min").value, 10),
+    soil_max: parseInt($("soil_max").value, 10),
+    soil_dry_raw: parseInt($("soil_dry_raw").value, 10),
+    soil_wet_raw: parseInt($("soil_wet_raw").value, 10),
     water_min: parseInt($("water_min").value, 10),
     water_max: parseInt($("water_max").value, 10),
     water_tolerance: parseInt($("water_tolerance").value, 10),
     water_sensor_max: parseInt($("water_sensor_max").value, 10),
-    soil_target: parseInt($("soil_target").value, 10),
-    soil_min: parseInt($("soil_min").value, 10),
-    soil_max: parseInt($("soil_max").value, 10),
-    soil_tolerance: parseInt($("soil_tolerance").value, 10),
-    soil_dry_raw: parseInt($("soil_dry_raw").value, 10),
-    soil_wet_raw: parseInt($("soil_wet_raw").value, 10),
-    temp_target: parseFloat($("temp_target").value),
-    temp_min: parseFloat($("temp_min").value),
-    temp_max: parseFloat($("temp_max").value),
-    temp_tolerance: parseFloat($("temp_tolerance").value),
-    humidity_target: parseFloat($("humidity_target").value),
-    humidity_min: parseFloat($("humidity_min").value),
-    humidity_max: parseFloat($("humidity_max").value),
-    humidity_tolerance: parseFloat($("humidity_tolerance").value),
     sensor_timeout_seconds: parseInt($("sensor_timeout_seconds").value, 10),
   };
 
-  try {
-    const res = await fetch("/api/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }).then((r) => r.json());
+  const res = await fetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  }).then((r) => r.json());
 
-    if (!res.ok) {
-      fb.className = "save-feedback error";
-      fb.textContent = res.error || "Save failed";
-      return;
-    }
-
-    state.formDirty = false;
-    fb.textContent = "Saved to Layerbase!";
-    setTimeout(() => { if (fb.textContent === "Saved to Layerbase!") fb.textContent = ""; }, 3000);
-    await fetchAll();
-  } catch (err) {
-    fb.className = "save-feedback error";
-    fb.textContent = err.message;
-  } finally {
-    btn.disabled = false;
+  if (!res.ok) {
+    fb.className = "limits-feedback error";
+    fb.textContent = res.error || "Failed";
+    return;
   }
+  state.limitsDirty = false;
+  fb.textContent = "Saved";
+  setTimeout(() => { if (fb.textContent === "Saved") fb.textContent = ""; }, 2500);
+  await fetchAll();
 }
 
 function wireEvents() {
-  document.querySelectorAll(".tab").forEach((t) => {
-    t.addEventListener("click", () => switchTab(t.dataset.tab));
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.addEventListener("click", () => switchTab(b.dataset.tab));
   });
 
-  const bind = (slider, input, extra) => {
-    $(slider).addEventListener("input", () => { $(input).value = $(slider).value; state.formDirty = true; if (extra) extra(); });
-    $(input).addEventListener("input", () => { $(slider).value = $(input).value; state.formDirty = true; if (extra) extra(); });
-  };
-  bind("water_target_slider", "water_target", updatePctHints);
-  bind("soil_target_slider", "soil_target", updatePctHints);
-  bind("temp_target_slider", "temp_target");
-  bind("humidity_target_slider", "humidity_target");
+  $("set-selector").addEventListener("change", async (e) => {
+    state.activeDeviceId = e.target.value;
+    state.settingsLoadedFor = null;
+    state.limitsDirty = false;
+    await fetchAll();
+  });
 
-  $("settings-form").querySelectorAll("input").forEach((el) => {
+  const bindSlider = (id, labelId, suffix) => {
+    const el = $(id);
     el.addEventListener("input", () => {
-      state.formDirty = true;
-      if (el.id === "water_sensor_max" || el.id === "soil_dry_raw" || el.id === "soil_wet_raw") updatePctHints();
+      state.sliderDragging = true;
+      $(labelId).textContent = `${el.value}${suffix}`;
+      paintSliderTrack(id);
     });
-  });
+    el.addEventListener("change", () => scheduleTargetSave());
+  };
 
-  $("settings-form").addEventListener("submit", saveSettings);
+  bindSlider("temp_target_slider", "val-temp", "°C");
+  bindSlider("humidity_target_slider", "val-humidity", "%");
+  bindSlider("soil_target_slider", "val-soil", "%");
+  bindSlider("water_target_slider", "val-water", "%");
 
   $("btn-auto-toggle").addEventListener("click", async () => {
     if (!state.latestSnapshot) return;
+    const next = !state.latestSnapshot.settings.auto_control_enabled;
+    setCircle("btn-auto-toggle", next);
     await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ auto_control_enabled: !state.latestSnapshot.settings.auto_control_enabled }),
+      body: JSON.stringify({ device_id: state.activeDeviceId, auto_control_enabled: next }),
     });
     await fetchAll();
   });
 
-  document.querySelectorAll("[data-preset]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const p = PRESETS[btn.dataset.preset];
-      if (!p) return;
-      populateForm(p);
-      state.formDirty = true;
-      $("save-feedback").textContent = "Preset loaded — click Save Targets";
-    });
+  // Grid interactions
+  $("grid-map").addEventListener("click", async (e) => {
+    const moveBtn = e.target.closest("[data-move-dev]");
+    if (moveBtn) {
+      e.stopPropagation();
+      openAssignModal(moveBtn.dataset.moveDev);
+      return;
+    }
+    const cell = e.target.closest("[data-select-dev]");
+    if (cell) {
+      state.activeDeviceId = cell.dataset.selectDev;
+      state.settingsLoadedFor = null;
+      state.limitsDirty = false;
+      switchTab("control");
+      await fetchAll();
+    }
   });
 
-  $("btn-view-alerts").addEventListener("click", () => switchTab("logs"));
-  $("action-filter").addEventListener("change", fetchAll);
+  $("unassigned-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-assign-dev]");
+    if (btn) openAssignModal(btn.dataset.assignDev);
+  });
 
+  // Modal interactions
+  $("modal-grid-picker").addEventListener("click", (e) => {
+    const cell = e.target.closest("[data-pick-row]");
+    if (!cell || cell.disabled) return;
+    $("pick-row").value = cell.dataset.pickRow;
+    $("pick-col").value = cell.dataset.pickCol;
+    syncPickerPreview();
+  });
+  $("pick-row").addEventListener("input", syncPickerPreview);
+  $("pick-col").addEventListener("input", syncPickerPreview);
+  $("btn-modal-confirm").addEventListener("click", confirmAssignPosition);
+  $("btn-modal-later").addEventListener("click", () => closeAssignModal(true));
+  $("btn-modal-close").addEventListener("click", () => closeAssignModal(true));
+
+  // Limits & Logs
+  $("limits-form").querySelectorAll("input").forEach((el) => {
+    el.addEventListener("input", () => { state.limitsDirty = true; });
+  });
+  $("limits-form").addEventListener("submit", saveLimits);
+
+  $("action-filter").addEventListener("change", fetchAll);
   const ackAll = async () => {
-    await fetch("/api/alerts/ack-all", { method: "POST" });
+    await fetch("/api/alerts/ack-all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: state.activeDeviceId }),
+    });
     await fetchAll();
   };
   $("btn-ack-all-banner").addEventListener("click", ackAll);
@@ -566,6 +772,7 @@ function wireEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  initGaugeArcs();
   wireEvents();
   fetchAll();
   setInterval(fetchAll, 2500);

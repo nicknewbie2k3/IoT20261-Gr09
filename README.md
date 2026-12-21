@@ -5,7 +5,7 @@ This project connects ESP32-S3 DHT11 and water level sensors via MQTT to a **Lay
 ## Architecture
 
 - **ESP32-S3 Firmware** ([test_sensors/test_sensors.ino](test_sensors/test_sensors.ino)): Reads DHT11 temperature/humidity and analog water level, publishes JSON to MQTT (`lab/group9/sensors`).
-- **MQTT-to-Layerbase Worker** ([backend_worker.py](backend_worker.py)): Subscribes to MQTT and stores the latest 100 rows in `dht11_readings` and `water_level_readings`.
+- **MQTT-to-Layerbase Worker** ([backend_worker.py](backend_worker.py)): Subscribes to MQTT (`lab/group9/devices/+/sensors` and legacy `lab/group9/sensors`) and stores per-device telemetry in `dht11_readings`, `water_level_readings`, and `soil_moisture_readings` with no row cap.
 - **Database Layer** ([db.py](db.py)): Manages Layerbase PostgreSQL tables:
   - `dht11_readings` & `water_level_readings` (existing sensor telemetry)
   - `control_settings` (desired targets, min/max thresholds, tolerances, auto-control toggle)
