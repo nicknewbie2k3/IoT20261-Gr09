@@ -1,5 +1,9 @@
 import math
 import os
+import re
+import threading
+import time
+import paho.mqtt.client as mqtt
 from flask import Flask, jsonify, render_template, request
 
 import db
@@ -9,6 +13,57 @@ app = Flask(__name__)
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 engine = ControlEngine(poll_interval=3.0)
+
+RELAY_SET = "lab/group9/devices/esp32s3/relay/set"
+RELAY_STATUS = "lab/group9/devices/esp32s3/relay/status"
+relay_client = mqtt.Client()
+relay_lock = threading.Lock()
+relay_status = None
+relay_seen = 0.0
+
+def relay_connect(client, userdata, flags, rc, *args):
+    if rc == 0:
+        client.subscribe(RELAY_STATUS)
+
+def relay_disconnect(client, userdata, *args):
+    global relay_status
+    with relay_lock:
+        relay_status = None
+
+def relay_receive(client, userdata, msg):
+    global relay_status, relay_seen
+    import json
+    try:
+        data = json.loads(msg.payload)
+        if data.get("state") not in ("ON", "OFF") or not re.fullmatch(r"[0-9a-f]{8}", data.get("session", "")):
+            return
+        with relay_lock:
+            relay_status = data
+            relay_seen = time.monotonic()
+    except (ValueError, TypeError, AttributeError):
+        pass
+
+relay_client.on_connect = relay_connect
+relay_client.on_disconnect = relay_disconnect
+relay_client.on_message = relay_receive
+
+@app.route("/api/relay", methods=["GET", "POST"])
+def api_relay():
+    with relay_lock:
+        status = dict(relay_status) if relay_status and time.monotonic() - relay_seen < 10 else None
+    if request.method == "GET":
+        return jsonify({"connected": relay_client.is_connected(), "state": status["state"] if status else None})
+    if not request.is_json:
+        return jsonify({"error": "JSON required"}), 400
+    command = (request.get_json(silent=True) or {}).get("state")
+    if command not in ("ON", "OFF"):
+        return jsonify({"error": "Invalid state"}), 400
+    if not relay_client.is_connected() or not status:
+        return jsonify({"error": "Chưa nhận phản hồi từ ESP32"}), 503
+    result = relay_client.publish(RELAY_SET, command + ":" + status["session"], qos=0, retain=False)
+    if result.rc != mqtt.MQTT_ERR_SUCCESS:
+        return jsonify({"error": "MQTT publish failed"}), 503
+    return jsonify({"ok": True})
 
 
 @app.route("/")
@@ -267,6 +322,8 @@ def api_ack_all_alerts():
 def create_and_start():
     db.init_control_tables()
     engine.start()
+    relay_client.connect_async(db.CONFIG["MQTT_BROKER"], 1883, 60)
+    relay_client.loop_start()
     return app
 
 

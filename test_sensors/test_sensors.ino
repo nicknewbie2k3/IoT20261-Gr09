@@ -2,10 +2,23 @@
 #include <WebServer.h>
 #include <DHT.h>
 #include <PubSubClient.h>
+#include <cstring>
+#include <esp_system.h>
+
+constexpr uint8_t RELAY_PIN = 6;
+constexpr uint8_t RELAY_ON = LOW;
+constexpr uint8_t RELAY_OFF = HIGH;
+constexpr unsigned long RELAY_MAX_MS = 10000;
+const char* RELAY_SET = "lab/group9/devices/esp32s3/relay/set";
+const char* RELAY_STATUS = "lab/group9/devices/esp32s3/relay/status";
+bool relayOn = false;
+unsigned long relayStartedMs = 0;
+unsigned long lastRelayReportMs = 0;
+uint32_t relaySession = 0;
 
 // Wi-Fi: giữ thông tin mạng đang dùng trên máy tính.
-const char* WIFI_SSID = "YOUR_WIFI_SSID";
-const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+const char* WIFI_SSID = "YOUR_SSID";
+const char* WIFI_PASS = "YOUR_PASSWORD";
 
 // Mosquitto chạy trên máy tính. Đổi IP nếu địa chỉ LAN của máy tính thay đổi.
 const char* MQTT_BROKER = "YOUR_IP";
@@ -44,6 +57,33 @@ String jsonData() {
   json += ",\"soil_moisture_raw\":" + String(soilRaw);
   json += "}";
   return json;
+}
+
+void reportRelay() {
+  if (!mqttClient.connected()) return;
+  char message[64];
+  snprintf(message, sizeof(message), "{\"state\":\"%s\",\"session\":\"%08lx\"}",
+           relayOn ? "ON" : "OFF", (unsigned long)relaySession);
+  mqttClient.publish(RELAY_STATUS, message, false);
+}
+
+void setRelay(bool on) {
+  if (on && relayOn) return; // Không gia hạn khi nhận ON lặp lại.
+  digitalWrite(RELAY_PIN, on ? RELAY_ON : RELAY_OFF);
+  relayOn = on;
+  if (on) relayStartedMs = millis();
+  reportRelay();
+}
+
+void onMqttMessage(char* topic, byte* payload, unsigned int length) {
+  if (strcmp(topic, RELAY_SET) != 0 || length >= 64) return;
+  char message[64], onCommand[32], offCommand[32];
+  memcpy(message, payload, length);
+  message[length] = '\0';
+  snprintf(onCommand, sizeof(onCommand), "ON:%08lx", (unsigned long)relaySession);
+  snprintf(offCommand, sizeof(offCommand), "OFF:%08lx", (unsigned long)relaySession);
+  if (strcmp(message, onCommand) == 0) setRelay(true);
+  else if (strcmp(message, offCommand) == 0) setRelay(false);
 }
 
 void publishSensorData() {
@@ -127,6 +167,9 @@ void connectMqttIfNeeded() {
 
   if (mqttClient.connect("ESP32S3_Group9_Sensors")) {
     Serial.println("MQTT connected");
+    relaySession = esp_random();
+    mqttClient.subscribe(RELAY_SET);
+    reportRelay();
     publishSensorData();  // Gửi mẫu mới nhất sau khi kết nối lại.
   } else {
     Serial.print("MQTT connection failed, state=");
@@ -138,6 +181,10 @@ void setup() {
   Serial.begin(115200);
   delay(500);
 
+  digitalWrite(RELAY_PIN, RELAY_OFF);
+  pinMode(RELAY_PIN, OUTPUT);
+  mqttClient.setCallback(onMqttMessage);
+  mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
   dht.begin();
   analogReadResolution(12);
   analogSetPinAttenuation(WATER_PIN, ADC_11db);
@@ -175,10 +222,18 @@ void setup() {
 }
 
 void loop() {
+  if (relayOn && (WiFi.status() != WL_CONNECTED || !mqttClient.connected() ||
+                  millis() - relayStartedMs >= RELAY_MAX_MS)) {
+    setRelay(false);
+  }
   if (WiFi.status() == WL_CONNECTED) {
     server.handleClient();
     connectMqttIfNeeded();
     mqttClient.loop();
+    if (millis() - lastRelayReportMs >= 3000) {
+      lastRelayReportMs = millis();
+      reportRelay();
+    }
   }
 
   if (millis() - lastReadMs >= SENSOR_INTERVAL_MS) {

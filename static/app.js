@@ -990,3 +990,35 @@ document.addEventListener("DOMContentLoaded", () => {
   fetchAll();
   setInterval(fetchAll, 2500);
 });
+
+async function refreshPump() {
+  try {
+    const res = await fetch("/api/relay");
+    const data = await res.json();
+    document.getElementById("pump-state").textContent =
+      data.connected && data.state ? "GPIO relay: " + data.state : "Chưa có phản hồi từ ESP32";
+    document.getElementById("pump-on").disabled = !(data.connected && data.state);
+    document.getElementById("pump-off").disabled = !(data.connected && data.state);
+  } catch (_) {
+    document.getElementById("pump-state").textContent = "Mất kết nối dashboard";
+    document.getElementById("pump-on").disabled = true;
+    document.getElementById("pump-off").disabled = true;
+  }
+}
+async function commandPump(state) {
+  const message = document.getElementById("pump-message");
+  try {
+    const res = await fetch("/api/relay", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({state})});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Gửi lệnh thất bại");
+    message.textContent = "Đã gửi lệnh " + state;
+    await refreshPump();
+  } catch (error) { message.textContent = error.message; }
+}
+document.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("pump-on").onclick = () => commandPump("ON");
+  document.getElementById("pump-off").onclick = () => commandPump("OFF");
+  refreshPump();
+  setInterval(refreshPump, 2000);
+});

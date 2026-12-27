@@ -1,5 +1,6 @@
 import json
 import time
+import threading
 import paho.mqtt.client as mqtt
 
 import db
@@ -12,9 +13,44 @@ MQTT_PASSWORD = CONFIG["MQTT_PASSWORD"]
 MQTT_LEGACY_TOPIC = CONFIG["MQTT_TOPIC"]
 MQTT_DEVICES_TOPIC = CONFIG["MQTT_DEVICES_TOPIC"]
 
-# Basic per-device write rate limit (seconds between inserts) to prevent DB flooding
-MIN_WRITE_INTERVAL_SEC = 1.0
+# ESP32 samples every 2 seconds. Keep only the newest pending sample per device.
+WRITE_INTERVAL_SEC = 2.0
+_pending = {}
 _last_write_by_device = {}
+_condition = threading.Condition()
+_stopping = False
+
+
+def enqueue_reading(device_id, reading):
+    with _condition:
+        _pending[device_id] = reading
+        _condition.notify()
+
+
+def database_writer():
+    """Run DB I/O outside the MQTT callback; coalesce samples during delays."""
+    while True:
+        with _condition:
+            while True:
+                if _stopping:
+                    return
+                now = time.monotonic()
+                ready = [dev for dev in _pending
+                         if now - _last_write_by_device.get(dev, float("-inf")) >= WRITE_INTERVAL_SEC]
+                if ready:
+                    device_id = ready[0]
+                    reading = _pending.pop(device_id)
+                    _last_write_by_device[device_id] = now
+                    break
+                wait = min((WRITE_INTERVAL_SEC - (now - _last_write_by_device.get(dev, now))
+                            for dev in _pending), default=None)
+                _condition.wait(timeout=wait)
+        saved = save_to_layerbase(device_id, *reading)
+        with _condition:
+            # Retry only if no newer sample arrived during the failed write.
+            if not saved and device_id not in _pending:
+                _pending[device_id] = reading
+            _condition.notify()
 
 
 def extract_device_id(topic, data):
@@ -33,12 +69,6 @@ def extract_device_id(topic, data):
 
 def save_to_layerbase(device_id, temp, humidity, water_raw, soil_raw=None):
     """Inserts per-device sensor data into Layerbase without row trimming."""
-    now = time.monotonic()
-    last = _last_write_by_device.get(device_id, 0.0)
-    if now - last < MIN_WRITE_INTERVAL_SEC:
-        return
-    _last_write_by_device[device_id] = now
-
     try:
         db.register_device(device_id)
         with db.get_db_connection() as conn:
@@ -62,8 +92,10 @@ def save_to_layerbase(device_id, temp, humidity, water_raw, soil_raw=None):
                     )
 
         print(f"-> Saved readings for device '{device_id}'")
+        return True
     except Exception as e:
         print(f"Database error during insert for '{device_id}': {e}")
+        return False
 
 
 def on_message(client, userdata, msg):
@@ -78,7 +110,7 @@ def on_message(client, userdata, msg):
         water_raw = int(data["water_level_raw"]) if data.get("water_level_raw") is not None else None
         soil_raw = int(data["soil_moisture_raw"]) if data.get("soil_moisture_raw") is not None else None
 
-        save_to_layerbase(device_id, temp, humidity, water_raw, soil_raw)
+        enqueue_reading(device_id, (temp, humidity, water_raw, soil_raw))
     except Exception as e:
         print(f"Rejected or failed payload: {e}")
 
@@ -97,6 +129,8 @@ if __name__ == "__main__":
     client.subscribe(MQTT_LEGACY_TOPIC)
     print(f"Subscribed to '{MQTT_DEVICES_TOPIC}' and legacy '{MQTT_LEGACY_TOPIC}'")
 
+    writer = threading.Thread(target=database_writer, name="telemetry-db-writer", daemon=True)
+    writer.start()
     client.loop_start()
     print("Backend worker is listening for multi-ESP32 sensor packets...")
 
@@ -104,4 +138,11 @@ if __name__ == "__main__":
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
+        pass
+    finally:
+        client.disconnect()
         client.loop_stop()
+        with _condition:
+            _stopping = True
+            _condition.notify_all()
+        writer.join(timeout=12)
