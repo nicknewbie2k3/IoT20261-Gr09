@@ -177,17 +177,61 @@ def analyze_water(current_raw, settings, history_raw=None, prev_active=False):
     }
 
 
+# Physical ADC bounds for healthy Capacitive Soil Moisture v1.2 probe on 12-bit ESP32 ADC (0-4095)
+# Values <= 150 indicate shorted probe/GND; >= 3900 indicate detached/open-circuit wire.
+SOIL_FAULT_MIN_RAW = 150
+SOIL_FAULT_MAX_RAW = 3900
+
+
 def analyze_soil_moisture(current_raw, settings, history_pct=None, prev_active=False):
     if current_raw is None:
         return None
     raw_val = float(current_raw)
-    current = raw_to_soil_moisture_pct(raw_val, settings)
     target = float(settings["soil_target"])
     min_val = float(settings["soil_min"])
     max_val = float(settings["soil_max"])
     tol = float(settings["soil_tolerance"])
     auto_on = bool(settings["auto_control_enabled"])
 
+    # FR4: Detect physical sensor hardware fault (shorted or detached wire) and halt irrigation
+    if raw_val <= SOIL_FAULT_MIN_RAW or raw_val >= SOIL_FAULT_MAX_RAW:
+        fault_kind = "shorted/low" if raw_val <= SOIL_FAULT_MIN_RAW else "disconnected/open"
+        fault_msg = (
+            f"Soil moisture sensor fault ({int(raw_val)} raw, {fault_kind}; valid range "
+            f"{SOIL_FAULT_MIN_RAW}–{SOIL_FAULT_MAX_RAW}). Automatic irrigation stopped."
+        )
+        return {
+            "parameter": "soil_moisture",
+            "label": "Dirt Moisture",
+            "unit": "%",
+            "current": 0.0,
+            "filtered": 0.0,
+            "median5": 0.0,
+            "current_raw": int(round(raw_val)),
+            "target": round(target, 1),
+            "min": min_val,
+            "max": max_val,
+            "tolerance": tol,
+            "delta": 0.0,
+            "hysteresis_active": False,
+            "sensor_fault": True,
+            "status": "SENSOR_FAULT",
+            "actuator": "add_water",
+            "action": "HOLD",
+            "intensity_percent": 0,
+            "alert": {
+                "active": True,
+                "parameter": "soil_moisture",
+                "severity": "CRITICAL",
+                "direction": "FAULT",
+                "message": fault_msg,
+                "threshold_min": min_val,
+                "threshold_max": max_val,
+            },
+            "reason": fault_msg,
+        }
+
+    current = raw_to_soil_moisture_pct(raw_val, settings)
     series = list(history_pct) if history_pct else [current]
     if not series or series[-1] != current:
         series.append(current)
@@ -243,6 +287,7 @@ def analyze_soil_moisture(current_raw, settings, history_pct=None, prev_active=F
         "tolerance": tol,
         "delta": round(delta, 1),
         "hysteresis_active": should_add,
+        "sensor_fault": False,
         "status": status,
         "actuator": actuator,
         "action": action,
@@ -450,6 +495,9 @@ class ControlEngine:
         self._last_reading_ts = {}
         self._snapshot_fetched_at = {}
 
+        # Optional FR3 callback: (device_id, auto_enabled, should_pump, reason) -> None
+        self.on_relay_decision = None
+
     def start(self):
         if self._thread and self._thread.is_alive():
             return
@@ -618,14 +666,26 @@ class ControlEngine:
 
         w_item = analysis.get("water_level")
         s_item = analysis.get("soil_moisture")
+        soil_fault = bool(s_item and s_item.get("sensor_fault"))
         water_needs_add = bool(w_item and not w_item.get("inactive") and w_item.get("action") == "INCREASE")
-        soil_needs_add = bool(s_item and not s_item.get("inactive") and s_item.get("action") == "INCREASE")
+        soil_needs_add = bool(s_item and not s_item.get("inactive") and not soil_fault and s_item.get("action") == "INCREASE")
+        # FR4 safety: never auto-pump if the soil sensor is faulted or sensors are inactive
+        should_pump = (
+            bool(settings.get("auto_control_enabled"))
+            and not sensor_health["display_paused"]
+            and not soil_fault
+            and (water_needs_add or soil_needs_add)
+        )
+        blocked_reason = "soil_sensor_fault" if soil_fault else ("sensors_inactive" if sensor_health["display_paused"] else None)
         add_water_relay = {
-            "active": bool(settings.get("auto_control_enabled")) and (water_needs_add or soil_needs_add),
+            "active": should_pump,
+            "blocked_reason": blocked_reason,
             "intensity_percent": max(
                 w_item["intensity_percent"] if water_needs_add else 0,
                 s_item["intensity_percent"] if soil_needs_add else 0,
-            ),
+            )
+            if should_pump
+            else 0,
             "method": "median5_ewma_hysteresis",
         }
 
@@ -656,7 +716,20 @@ class ControlEngine:
                 )
             else:
                 self.snapshots[device_id] = snapshot
-            return self.snapshots[device_id]
+            final_snap = self.snapshots[device_id]
+
+        # FR3: Dispatch automatic relay decision to physical MQTT handler
+        if self.on_relay_decision:
+            try:
+                self.on_relay_decision(
+                    device_id,
+                    bool(final_snap["settings"].get("auto_control_enabled")),
+                    bool(final_snap["add_water_relay"]["active"]),
+                    final_snap["add_water_relay"].get("blocked_reason") or "auto_control",
+                )
+            except Exception as exc:
+                print(f"[ControlEngine] Relay callback error: {exc}")
+        return final_snap
 
     def _rebuild_snapshot_in_memory(self, device_id, set_row, readings, settings):
         hist_obj = self.histories.get(device_id)
@@ -667,18 +740,29 @@ class ControlEngine:
 
         w_item = analysis.get("water_level")
         s_item = analysis.get("soil_moisture")
+        soil_fault = bool(s_item and s_item.get("sensor_fault"))
         water_needs_add = bool(w_item and not w_item.get("inactive") and w_item.get("action") == "INCREASE")
-        soil_needs_add = bool(s_item and not s_item.get("inactive") and s_item.get("action") == "INCREASE")
+        soil_needs_add = bool(s_item and not s_item.get("inactive") and not soil_fault and s_item.get("action") == "INCREASE")
+        should_pump = (
+            bool(settings.get("auto_control_enabled"))
+            and not sensor_health["display_paused"]
+            and not soil_fault
+            and (water_needs_add or soil_needs_add)
+        )
+        blocked_reason = "soil_sensor_fault" if soil_fault else ("sensors_inactive" if sensor_health["display_paused"] else None)
         self._hysteresis_state[device_id] = {
-            "water_level": water_needs_add,
-            "soil_moisture": soil_needs_add,
+            "water_level": water_needs_add and should_pump,
+            "soil_moisture": soil_needs_add and should_pump,
         }
         add_water_relay = {
-            "active": bool(settings.get("auto_control_enabled")) and (water_needs_add or soil_needs_add),
+            "active": should_pump,
+            "blocked_reason": blocked_reason,
             "intensity_percent": max(
                 w_item["intensity_percent"] if water_needs_add else 0,
                 s_item["intensity_percent"] if soil_needs_add else 0,
-            ),
+            )
+            if should_pump
+            else 0,
             "method": "median5_ewma_hysteresis",
         }
         return {
@@ -706,7 +790,18 @@ class ControlEngine:
             readings = existing["readings"] if existing else {}
             snap = self._rebuild_snapshot_in_memory(device_id, set_row, readings, updated_settings)
             self.snapshots[device_id] = snap
-            return snap
+
+        if self.on_relay_decision:
+            try:
+                self.on_relay_decision(
+                    device_id,
+                    bool(updated_settings.get("auto_control_enabled")),
+                    bool(snap["add_water_relay"]["active"]),
+                    snap["add_water_relay"].get("blocked_reason") or "settings_update",
+                )
+            except Exception as exc:
+                print(f"[ControlEngine] Relay callback error: {exc}")
+        return snap
 
     def _with_live_ages(self, device_id, snap):
         """Advance cached DB reading ages by local monotonic elapsed time so timeout triggers on the exact second."""

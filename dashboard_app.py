@@ -14,55 +14,160 @@ app.config["TEMPLATES_AUTO_RELOAD"] = True
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 engine = ControlEngine(poll_interval=3.0)
 
-RELAY_SET = "lab/group9/devices/esp32s3/relay/set"
-RELAY_STATUS = "lab/group9/devices/esp32s3/relay/status"
+RELAY_STATUS_WILDCARD = "lab/group9/devices/+/relay/status"
+AUTO_PUMP_COOLDOWN_SEC = 15.0  # Soak interval between 10s hardware pump bursts
 relay_client = mqtt.Client()
 relay_lock = threading.Lock()
-relay_status = None
-relay_seen = 0.0
+# Per-device relay state: device_id -> {status, seen, auto_owned, last_auto_stop, last_auto_event}
+relay_states = {}
+
+
+def _relay_set_topic(relay_dev_id):
+    return f"lab/group9/devices/{relay_dev_id}/relay/set"
+
+
+def _resolve_relay_key(device_id):
+    """Find matching relay entry for device_id (falls back to legacy 'esp32s3' for 'default')."""
+    if device_id in relay_states:
+        return device_id
+    if device_id == db.DEFAULT_DEVICE_ID and "esp32s3" in relay_states:
+        return "esp32s3"
+    return device_id
+
 
 def relay_connect(client, userdata, flags, rc, *args):
     if rc == 0:
-        client.subscribe(RELAY_STATUS)
+        client.subscribe(RELAY_STATUS_WILDCARD)
+
 
 def relay_disconnect(client, userdata, *args):
-    global relay_status
     with relay_lock:
-        relay_status = None
+        for entry in relay_states.values():
+            entry["status"] = None
+            entry["auto_owned"] = False
+
 
 def relay_receive(client, userdata, msg):
-    global relay_status, relay_seen
     import json
     try:
+        parts = msg.topic.strip("/").split("/")
+        if len(parts) < 5 or parts[-2] != "relay" or parts[-1] != "status":
+            return
+        dev_id = parts[-3].strip()
         data = json.loads(msg.payload)
         if data.get("state") not in ("ON", "OFF") or not re.fullmatch(r"[0-9a-f]{8}", data.get("session", "")):
             return
+        now = time.monotonic()
         with relay_lock:
-            relay_status = data
-            relay_seen = time.monotonic()
+            entry = relay_states.setdefault(
+                dev_id,
+                {"status": None, "seen": 0.0, "auto_owned": False, "last_auto_stop": 0.0, "last_auto_event": None},
+            )
+            prev_state = entry["status"].get("state") if entry["status"] else None
+            entry["status"] = data
+            entry["seen"] = now
+            # If ESP32's 10s safety timer turned an auto-started pump OFF, start soak cooldown
+            if prev_state == "ON" and data["state"] == "OFF" and entry["auto_owned"]:
+                entry["auto_owned"] = False
+                entry["last_auto_stop"] = now
     except (ValueError, TypeError, AttributeError):
         pass
+
+
+def handle_auto_relay_decision(device_id, auto_enabled, should_pump, reason):
+    """FR3 + FR4: Automatically drive each ESP32's own pump relay with 15s soak cooldown & fault shutoff."""
+    now = time.monotonic()
+    with relay_lock:
+        if not relay_client.is_connected():
+            return
+        rkey = _resolve_relay_key(device_id)
+        entry = relay_states.get(rkey)
+        if not entry or not entry["status"] or now - entry["seen"] >= 10:
+            return
+        curr_state = entry["status"]["state"]
+        session = entry["status"]["session"]
+        topic = _relay_set_topic(rkey)
+
+        if not auto_enabled:
+            if entry["auto_owned"] and curr_state == "ON":
+                relay_client.publish(topic, "OFF:" + session, qos=0, retain=False)
+                entry["auto_owned"] = False
+                entry["last_auto_stop"] = now
+                entry["last_auto_event"] = "Auto OFF -> pump stopped"
+            return
+
+        if should_pump:
+            if curr_state == "OFF":
+                if now - entry["last_auto_stop"] >= AUTO_PUMP_COOLDOWN_SEC:
+                    res = relay_client.publish(topic, "ON:" + session, qos=0, retain=False)
+                    if res.rc == mqtt.MQTT_ERR_SUCCESS:
+                        entry["auto_owned"] = True
+                        entry["last_auto_event"] = "Auto pump ON (10s max burst)"
+        else:
+            if curr_state == "ON" and (entry["auto_owned"] or reason in ("soil_sensor_fault", "sensors_inactive")):
+                res = relay_client.publish(topic, "OFF:" + session, qos=0, retain=False)
+                if res.rc == mqtt.MQTT_ERR_SUCCESS:
+                    entry["auto_owned"] = False
+                    entry["last_auto_stop"] = now
+                    entry["last_auto_event"] = f"Auto pump OFF ({reason})"
+
 
 relay_client.on_connect = relay_connect
 relay_client.on_disconnect = relay_disconnect
 relay_client.on_message = relay_receive
+engine.on_relay_decision = handle_auto_relay_decision
+
 
 @app.route("/api/relay", methods=["GET", "POST"])
 def api_relay():
+    now = time.monotonic()
+    req_dev = request.args.get("device_id")
+    if request.method == "POST":
+        if not request.is_json:
+            return jsonify({"error": "JSON required"}), 400
+        body = request.get_json(silent=True) or {}
+        req_dev = body.get("device_id") or req_dev
+    else:
+        body = {}
+
+    dev_id = engine.resolve_device_id(req_dev)
     with relay_lock:
-        status = dict(relay_status) if relay_status and time.monotonic() - relay_seen < 10 else None
+        rkey = _resolve_relay_key(dev_id)
+        entry = relay_states.get(rkey)
+        status = dict(entry["status"]) if entry and entry["status"] and now - entry["seen"] < 10 else None
+        cooldown_rem = (
+            max(0, int(round(AUTO_PUMP_COOLDOWN_SEC - (now - entry["last_auto_stop"]))))
+            if entry and entry["last_auto_stop"]
+            else 0
+        )
+        auto_owned = bool(entry["auto_owned"]) if entry else False
+        auto_evt = entry["last_auto_event"] if entry else None
+
     if request.method == "GET":
-        return jsonify({"connected": relay_client.is_connected(), "state": status["state"] if status else None})
-    if not request.is_json:
-        return jsonify({"error": "JSON required"}), 400
-    command = (request.get_json(silent=True) or {}).get("state")
+        return jsonify(
+            {
+                "device_id": dev_id,
+                "connected": relay_client.is_connected(),
+                "state": status["state"] if status else None,
+                "auto_active": auto_owned,
+                "cooldown_seconds": cooldown_rem,
+                "last_auto_event": auto_evt,
+            }
+        )
+
+    command = body.get("state")
     if command not in ("ON", "OFF"):
         return jsonify({"error": "Invalid state"}), 400
     if not relay_client.is_connected() or not status:
         return jsonify({"error": "Chưa nhận phản hồi từ ESP32"}), 503
-    result = relay_client.publish(RELAY_SET, command + ":" + status["session"], qos=0, retain=False)
+    result = relay_client.publish(_relay_set_topic(rkey), command + ":" + status["session"], qos=0, retain=False)
     if result.rc != mqtt.MQTT_ERR_SUCCESS:
         return jsonify({"error": "MQTT publish failed"}), 503
+    with relay_lock:
+        if entry:
+            entry["auto_owned"] = False
+            if command == "OFF":
+                entry["last_auto_stop"] = time.monotonic()
     return jsonify({"ok": True})
 
 

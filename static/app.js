@@ -13,6 +13,8 @@ const state = {
   modalDeviceId: null,
   relayConnected: false,
   relayState: null,
+  relayCooldown: 0,
+  relayAutoActive: false,
   sendingRelay: false,
 };
 
@@ -882,7 +884,7 @@ function wireEvents() {
     state.activeDeviceId = e.target.value;
     state.settingsLoadedFor = null;
     state.limitsDirty = false;
-    await fetchAll();
+    await Promise.all([fetchAll(), refreshPump()]);
   });
 
   const bindSlider = (id, labelId, suffix) => {
@@ -945,7 +947,7 @@ function wireEvents() {
       state.settingsLoadedFor = null;
       state.limitsDirty = false;
       switchTab("control");
-      await fetchAll();
+      await Promise.all([fetchAll(), refreshPump()]);
     }
   });
 
@@ -1005,16 +1007,23 @@ function renderPumpControl() {
   setCircle("btn-pump-toggle", isOn);
 
   const snap = state.latestSnapshot;
+  const blocked = snap && snap.add_water_relay ? snap.add_water_relay.blocked_reason : null;
   const autoNeedsWater = Boolean(snap && snap.add_water_relay && snap.add_water_relay.active && !snap.sensor_health?.display_paused);
 
-  if (!ready) {
+  if (blocked === "soil_sensor_fault") {
+    note.textContent = "Stopped · Soil sensor fault";
+    note.classList.remove("live");
+  } else if (!ready) {
     note.textContent = "Waiting for ESP32 relay";
     note.classList.remove("live");
   } else if (isOn) {
-    note.textContent = "Running · auto-off 10s";
+    note.textContent = state.relayAutoActive ? "Auto running · max 10s" : "Running · auto-off 10s";
+    note.classList.add("live");
+  } else if (autoNeedsWater && state.relayCooldown > 0) {
+    note.textContent = `Auto soak cooldown (${state.relayCooldown}s)`;
     note.classList.add("live");
   } else if (autoNeedsWater) {
-    note.textContent = "Ready · water needed";
+    note.textContent = "Auto: watering ready";
     note.classList.add("live");
   } else {
     note.textContent = "ESP32 Ready · max 10s";
@@ -1024,13 +1033,18 @@ function renderPumpControl() {
 
 async function refreshPump() {
   try {
-    const res = await fetch("/api/relay");
+    const devParam = state.activeDeviceId ? `?device_id=${encodeURIComponent(state.activeDeviceId)}` : "";
+    const res = await fetch(`/api/relay${devParam}`);
     const data = await res.json();
     state.relayConnected = Boolean(data.connected);
     state.relayState = data.state || null;
+    state.relayCooldown = Number(data.cooldown_seconds || 0);
+    state.relayAutoActive = Boolean(data.auto_active);
   } catch (_) {
     state.relayConnected = false;
     state.relayState = null;
+    state.relayCooldown = 0;
+    state.relayAutoActive = false;
   }
   renderPumpControl();
 }
@@ -1046,7 +1060,7 @@ async function commandPump(targetState) {
     const res = await fetch("/api/relay", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ state: targetState }),
+      body: JSON.stringify({ device_id: state.activeDeviceId, state: targetState }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Failed to send pump command");
