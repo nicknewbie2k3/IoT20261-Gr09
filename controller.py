@@ -1,6 +1,7 @@
 import datetime
 import statistics
 import threading
+import time
 
 import db
 
@@ -445,6 +446,9 @@ class ControlEngine:
         self.cached_action_logs = []
         self.cached_alert_logs = []
         self._settings_version = {}
+        self._last_discover_at = 0.0
+        self._last_reading_ts = {}
+        self._snapshot_fetched_at = {}
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -560,25 +564,37 @@ class ControlEngine:
         with self._lock:
             start_ver = self._settings_version.get(device_id, 0)
             prev_hyst = dict(self._hysteresis_state.get(device_id, {}))
+            cached_hist = self.histories.get(device_id)
+            prev_ts = self._last_reading_ts.get(device_id)
 
         settings = db.get_settings(device_id)
         readings = db.get_latest_sensor_readings(device_id)
-        raw_hist = db.get_sensor_history(device_id=device_id, limit=60)
-        soil_with_pct = [
-            {
-                "soil_moisture_raw": r["soil_moisture_raw"],
-                "soil_moisture_pct": raw_to_soil_moisture_pct(r["soil_moisture_raw"], settings),
-                "recorded_at": r["recorded_at"],
+        fetched_mono = time.monotonic()
+
+        curr_ts = (
+            readings.get("dht_recorded_at"),
+            readings.get("water_recorded_at"),
+            readings.get("soil_recorded_at"),
+        )
+        if cached_hist is None or curr_ts != prev_ts or force_log:
+            raw_hist = db.get_sensor_history(device_id=device_id, limit=60)
+            soil_with_pct = [
+                {
+                    "soil_moisture_raw": r["soil_moisture_raw"],
+                    "soil_moisture_pct": raw_to_soil_moisture_pct(r["soil_moisture_raw"], settings),
+                    "recorded_at": r["recorded_at"],
+                }
+                for r in raw_hist.get("soil_moisture", [])
+            ]
+            hist_obj = {
+                "mode": "live_db",
+                "device_id": device_id,
+                "dht11": raw_hist.get("dht11", []),
+                "water_level": raw_hist.get("water_level", []),
+                "soil_moisture": soil_with_pct,
             }
-            for r in raw_hist.get("soil_moisture", [])
-        ]
-        hist_obj = {
-            "mode": "live_db",
-            "device_id": device_id,
-            "dht11": raw_hist.get("dht11", []),
-            "water_level": raw_hist.get("water_level", []),
-            "soil_moisture": soil_with_pct,
-        }
+        else:
+            hist_obj = cached_hist
 
         sensor_health = evaluate_sensor_health(readings, settings)
         analysis = analyze_all(readings, settings, history=hist_obj, prev_hysteresis=prev_hyst)
@@ -627,6 +643,8 @@ class ControlEngine:
 
         with self._lock:
             self.histories[device_id] = hist_obj
+            self._last_reading_ts[device_id] = curr_ts
+            self._snapshot_fetched_at[device_id] = fetched_mono
             self._hysteresis_state[device_id] = new_hyst
             # Do not overwrite a newer user settings update that landed mid-poll
             if self._settings_version.get(device_id, 0) == start_ver:
@@ -690,8 +708,28 @@ class ControlEngine:
             self.snapshots[device_id] = snap
             return snap
 
+    def _with_live_ages(self, device_id, snap):
+        """Advance cached DB reading ages by local monotonic elapsed time so timeout triggers on the exact second."""
+        if not snap:
+            return snap
+        fetched_at = self._snapshot_fetched_at.get(device_id)
+        if fetched_at is None:
+            return snap
+        elapsed = max(0.0, time.monotonic() - fetched_at)
+        if elapsed < 1.0:
+            return snap
+        base_readings = snap.get("readings") or {}
+        live_readings = dict(base_readings)
+        for k in ("dht_age_seconds", "water_age_seconds", "soil_age_seconds"):
+            if live_readings.get(k) is not None:
+                live_readings[k] = round(float(live_readings[k]) + elapsed, 1)
+        return self._rebuild_snapshot_in_memory(device_id, snap["set_info"], live_readings, snap["settings"])
+
     def evaluate_all(self, force_log=False):
-        db.discover_new_devices()
+        now = time.monotonic()
+        if force_log or (now - self._last_discover_at >= 30.0):
+            db.discover_new_devices()
+            self._last_discover_at = now
         sets = db.list_sensor_sets()
         with self._lock:
             self.cached_sets = sets
@@ -744,7 +782,7 @@ class ControlEngine:
             out = []
             for s in self.cached_sets:
                 dev_id = s["device_id"]
-                snap = self.snapshots.get(dev_id)
+                snap = self._with_live_ages(dev_id, self.snapshots.get(dev_id))
                 summary = {
                     "device_id": dev_id,
                     "grid_row": s.get("grid_row"),
@@ -774,7 +812,8 @@ class ControlEngine:
 
     def get_snapshot(self, requested_id=None):
         dev_id = self.resolve_device_id(requested_id)
-        snap = self.snapshots.get(dev_id)
+        with self._lock:
+            snap = self._with_live_ages(dev_id, self.snapshots.get(dev_id))
         if snap is None:
             snap = self.evaluate_single(dev_id, force_log=False)
         return snap

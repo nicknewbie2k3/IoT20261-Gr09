@@ -11,6 +11,9 @@ const state = {
   arcLength: 335,
   dismissedPromptIds: new Set(),
   modalDeviceId: null,
+  relayConnected: false,
+  relayState: null,
+  sendingRelay: false,
 };
 
 const GRID_ROWS = [0, 1, 2];
@@ -404,12 +407,13 @@ function renderSnapshot(snapshot, unackAlerts) {
     setGauge("arc-water", 0, 0, 100, null);
   }
 
-  // Auto Mode & Single Relay (Add Water) Circles
+  // Auto Mode circle & Water Pump live indicator
   if (!state.savingAuto) {
-    setCircle("btn-auto-toggle", Boolean(settings.auto_control_enabled));
-    const relay = snapshot.add_water_relay || { active: false };
-    setCircle("ind-add-water", Boolean(relay.active) && !isPaused);
+    const autoOn = Boolean(settings.auto_control_enabled);
+    setCircle("btn-auto-toggle", autoOn);
+    $("auto-status-note").textContent = autoOn ? "Automatic" : "Manual";
   }
+  renderPumpControl();
 
   // Sync sliders when user isn't dragging
   if (!state.sliderDragging) {
@@ -903,7 +907,7 @@ function wireEvents() {
     state.savingAuto = true;
     btn.disabled = true;
     setCircle("btn-auto-toggle", next);
-    if (!next) setCircle("ind-add-water", false);
+    $("auto-status-note").textContent = next ? "Automatic" : "Manual";
 
     try {
       const res = await fetch("/api/settings", {
@@ -919,6 +923,12 @@ function wireEvents() {
       state.savingAuto = false;
       btn.disabled = false;
     }
+  });
+
+  $("btn-pump-toggle").addEventListener("click", () => {
+    if (state.sendingRelay || !state.relayConnected || !state.relayState) return;
+    const nextCmd = state.relayState === "ON" ? "OFF" : "ON";
+    commandPump(nextCmd);
   });
 
   // Grid interactions
@@ -984,41 +994,82 @@ function wireEvents() {
   });
 }
 
-document.addEventListener("DOMContentLoaded", () => {
-  initGaugeArcs();
-  wireEvents();
-  fetchAll();
-  setInterval(fetchAll, 2500);
-});
+function renderPumpControl() {
+  const btn = $("btn-pump-toggle");
+  const note = $("pump-status-note");
+  if (!btn || !note) return;
+
+  const ready = Boolean(state.relayConnected && state.relayState);
+  const isOn = ready && state.relayState === "ON";
+  btn.disabled = !ready || state.sendingRelay;
+  setCircle("btn-pump-toggle", isOn);
+
+  const snap = state.latestSnapshot;
+  const autoNeedsWater = Boolean(snap && snap.add_water_relay && snap.add_water_relay.active && !snap.sensor_health?.display_paused);
+
+  if (!ready) {
+    note.textContent = "Waiting for ESP32 relay";
+    note.classList.remove("live");
+  } else if (isOn) {
+    note.textContent = "Running · auto-off 10s";
+    note.classList.add("live");
+  } else if (autoNeedsWater) {
+    note.textContent = "Ready · water needed";
+    note.classList.add("live");
+  } else {
+    note.textContent = "ESP32 Ready · max 10s";
+    note.classList.remove("live");
+  }
+}
 
 async function refreshPump() {
   try {
     const res = await fetch("/api/relay");
     const data = await res.json();
-    document.getElementById("pump-state").textContent =
-      data.connected && data.state ? "GPIO relay: " + data.state : "Chưa có phản hồi từ ESP32";
-    document.getElementById("pump-on").disabled = !(data.connected && data.state);
-    document.getElementById("pump-off").disabled = !(data.connected && data.state);
+    state.relayConnected = Boolean(data.connected);
+    state.relayState = data.state || null;
   } catch (_) {
-    document.getElementById("pump-state").textContent = "Mất kết nối dashboard";
-    document.getElementById("pump-on").disabled = true;
-    document.getElementById("pump-off").disabled = true;
+    state.relayConnected = false;
+    state.relayState = null;
+  }
+  renderPumpControl();
+}
+
+async function commandPump(targetState) {
+  const msg = $("pump-message");
+  state.sendingRelay = true;
+  msg.classList.remove("error");
+  msg.textContent = targetState === "ON" ? "Turning pump ON..." : "Turning pump OFF...";
+  renderPumpControl();
+
+  try {
+    const res = await fetch("/api/relay", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state: targetState }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Failed to send pump command");
+    state.relayState = targetState;
+    msg.textContent = targetState === "ON" ? "Pump ON (auto-off after 10s)" : "Pump turned OFF";
+    setTimeout(() => {
+      if (msg.textContent.startsWith("Pump ")) msg.textContent = "";
+    }, 3000);
+    await refreshPump();
+  } catch (error) {
+    msg.classList.add("error");
+    msg.textContent = error.message;
+  } finally {
+    state.sendingRelay = false;
+    renderPumpControl();
   }
 }
-async function commandPump(state) {
-  const message = document.getElementById("pump-message");
-  try {
-    const res = await fetch("/api/relay", {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({state})});
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Gửi lệnh thất bại");
-    message.textContent = "Đã gửi lệnh " + state;
-    await refreshPump();
-  } catch (error) { message.textContent = error.message; }
-}
+
 document.addEventListener("DOMContentLoaded", () => {
-  document.getElementById("pump-on").onclick = () => commandPump("ON");
-  document.getElementById("pump-off").onclick = () => commandPump("OFF");
+  initGaugeArcs();
+  wireEvents();
+  fetchAll();
   refreshPump();
+  setInterval(fetchAll, 2500);
   setInterval(refreshPump, 2000);
 });

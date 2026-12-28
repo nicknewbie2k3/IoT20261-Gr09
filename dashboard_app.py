@@ -322,7 +322,9 @@ def api_ack_all_alerts():
 def create_and_start():
     db.init_control_tables()
     engine.start()
-    relay_client.connect_async(db.CONFIG["MQTT_BROKER"], 1883, 60)
+    if db.CONFIG["MQTT_USERNAME"]:
+        relay_client.username_pw_set(db.CONFIG["MQTT_USERNAME"], db.CONFIG["MQTT_PASSWORD"] or None)
+    relay_client.connect_async(db.CONFIG["MQTT_BROKER"], db.CONFIG["MQTT_PORT"], 60)
     relay_client.loop_start()
     return app
 

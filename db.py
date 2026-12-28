@@ -64,7 +64,7 @@ def _get_pool():
                     minconn=1,
                     maxconn=6,
                     dsn=DATABASE_URL,
-                    connect_timeout=10,
+                    connect_timeout=8,
                     keepalives=1,
                     keepalives_idle=30,
                     keepalives_interval=10,
@@ -617,73 +617,67 @@ def update_settings(payload, device_id=DEFAULT_DEVICE_ID):
 
 
 def get_latest_sensor_readings(device_id=DEFAULT_DEVICE_ID):
-    """Fetch the most recent DHT11, water level, and dirt moisture readings + DB clock ages for a device."""
+    """Fetch latest DHT11, water level, and dirt moisture readings + DB clock ages in a single SQL roundtrip."""
     dev_id = str(device_id or DEFAULT_DEVICE_ID).strip()
     with get_db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
                 SELECT
-                    temperature,
-                    humidity,
-                    recorded_at,
-                    EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - recorded_at))::FLOAT AS age_seconds
-                FROM dht11_readings
-                WHERE device_id = %s
-                ORDER BY recorded_at DESC
-                LIMIT 1;
+                    d.temperature,
+                    d.humidity,
+                    d.recorded_at AS dht_recorded_at,
+                    EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - d.recorded_at))::FLOAT AS dht_age_seconds,
+                    w.water_level_raw,
+                    w.recorded_at AS water_recorded_at,
+                    EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - w.recorded_at))::FLOAT AS water_age_seconds,
+                    s.soil_moisture_raw,
+                    s.recorded_at AS soil_recorded_at,
+                    EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - s.recorded_at))::FLOAT AS soil_age_seconds
+                FROM (SELECT 1) AS _one
+                LEFT JOIN LATERAL (
+                    SELECT temperature, humidity, recorded_at
+                    FROM dht11_readings
+                    WHERE device_id = %s
+                    ORDER BY recorded_at DESC
+                    LIMIT 1
+                ) d ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT water_level_raw, recorded_at
+                    FROM water_level_readings
+                    WHERE device_id = %s
+                    ORDER BY recorded_at DESC
+                    LIMIT 1
+                ) w ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT soil_moisture_raw, recorded_at
+                    FROM soil_moisture_readings
+                    WHERE device_id = %s
+                    ORDER BY recorded_at DESC
+                    LIMIT 1
+                ) s ON TRUE;
                 """,
-                (dev_id,),
+                (dev_id, dev_id, dev_id),
             )
-            dht = _serialize_row(cur.fetchone())
-
-            cur.execute(
-                """
-                SELECT
-                    water_level_raw,
-                    recorded_at,
-                    EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - recorded_at))::FLOAT AS age_seconds
-                FROM water_level_readings
-                WHERE device_id = %s
-                ORDER BY recorded_at DESC
-                LIMIT 1;
-                """,
-                (dev_id,),
-            )
-            water = _serialize_row(cur.fetchone())
-
-            cur.execute(
-                """
-                SELECT
-                    soil_moisture_raw,
-                    recorded_at,
-                    EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - recorded_at))::FLOAT AS age_seconds
-                FROM soil_moisture_readings
-                WHERE device_id = %s
-                ORDER BY recorded_at DESC
-                LIMIT 1;
-                """,
-                (dev_id,),
-            )
-            soil = _serialize_row(cur.fetchone())
+            row = _serialize_row(cur.fetchone()) or {}
 
     return {
         "device_id": dev_id,
-        "temperature": dht["temperature"] if dht else None,
-        "humidity": dht["humidity"] if dht else None,
-        "dht_recorded_at": dht["recorded_at"] if dht else None,
-        "dht_age_seconds": round(max(0.0, float(dht["age_seconds"])), 1)
-        if dht and dht.get("age_seconds") is not None
+        "temperature": row.get("temperature"),
+        "humidity": row.get("humidity"),
+        "dht_recorded_at": row.get("dht_recorded_at"),
+        "dht_age_seconds": round(max(0.0, float(row["dht_age_seconds"])), 1)
+        if row.get("dht_age_seconds") is not None
         else None,
-        "water_level_raw": water["water_level_raw"] if water else None,
-        "water_recorded_at": water["recorded_at"] if water else None,
-        "water_age_seconds": round(max(0.0, float(water["age_seconds"])), 1)
-        if water and water.get("age_seconds") is not None
+        "water_level_raw": row.get("water_level_raw"),
+        "water_recorded_at": row.get("water_recorded_at"),
+        "water_age_seconds": round(max(0.0, float(row["water_age_seconds"])), 1)
+        if row.get("water_age_seconds") is not None
         else None,
-        "soil_moisture_raw": soil["soil_moisture_raw"] if soil else None,
-        "soil_recorded_at": soil["recorded_at"] if soil else None,
-        "soil_age_seconds": round(max(0.0, float(soil["age_seconds"])), 1)
-        if soil and soil.get("age_seconds") is not None
+        "soil_moisture_raw": row.get("soil_moisture_raw"),
+        "soil_recorded_at": row.get("soil_recorded_at"),
+        "soil_age_seconds": round(max(0.0, float(row["soil_age_seconds"])), 1)
+        if row.get("soil_age_seconds") is not None
         else None,
     }
 

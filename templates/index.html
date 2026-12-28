@@ -244,12 +244,15 @@
         <div class="circle-item">
           <span class="circle-label">Auto Mode</span>
           <button id="btn-auto-toggle" class="circle-btn on" type="button">ON</button>
+          <span class="circle-sub" id="auto-status-note">Automatic</span>
         </div>
         <div class="circle-item">
-          <span class="circle-label">Add Water</span>
-          <div id="ind-add-water" class="circle-btn off add-water-circle" aria-live="polite">OFF</div>
+          <span class="circle-label">Water Pump</span>
+          <button id="btn-pump-toggle" class="circle-btn off add-water-circle" type="button" disabled>OFF</button>
+          <span class="circle-sub" id="pump-status-note">Waiting for ESP32</span>
         </div>
       </div>
+      <div class="pump-toast" id="pump-message" role="status"></div>
     </section>
 
     <!-- TAB 3: TRENDS -->
@@ -391,12 +394,5 @@
   </div>
 
   <script src="/static/app.js"></script>
-<section class="sub-card" style="margin:16px">
-  <h2>Bơm nước thủ công</h2>
-  <p id="pump-state">Chưa có phản hồi từ ESP32</p>
-  <button type="button" id="pump-on">Bật tối đa 10 giây</button>
-  <button type="button" id="pump-off">Tắt</button>
-  <p id="pump-message" role="status"></p>
-</section>
 </body>
 </html>

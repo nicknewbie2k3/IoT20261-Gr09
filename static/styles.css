@@ -418,8 +418,38 @@ button.circle-btn.on:hover {
   border: 1.6px solid #334155;
 }
 
-button.circle-btn.off:hover {
+button.circle-btn.off:hover:not(:disabled) {
   background: #f8fafc;
+}
+
+button.circle-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.circle-sub {
+  font-size: 0.72rem;
+  color: var(--muted);
+  text-align: center;
+  min-height: 16px;
+}
+
+.circle-sub.live {
+  color: #0284c7;
+  font-weight: 600;
+}
+
+.pump-toast {
+  min-height: 16px;
+  text-align: center;
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: #16a34a;
+  margin-top: -8px;
+}
+
+.pump-toast.error {
+  color: var(--crit);
 }
 
 /* 3x3 Grid Map (0-2, a-c) */
