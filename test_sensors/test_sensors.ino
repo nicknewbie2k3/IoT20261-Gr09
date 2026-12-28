@@ -206,8 +206,11 @@ void setup() {
   if (strlen(DEVICE_ID_OVERRIDE) > 0) {
     deviceId = String(DEVICE_ID_OVERRIDE);
   } else {
-    deviceId = WiFi.macAddress();
-    deviceId.replace(":", "");
+    uint64_t mac = ESP.getEfuseMac();
+    char macBuf[13];
+    snprintf(macBuf, sizeof(macBuf), "%04X%08X",
+             (uint16_t)(mac >> 32), (uint32_t)(mac & 0xFFFFFFFF));
+    deviceId = String(macBuf);
   }
   mqttClientId = "ESP32_" + deviceId;
   sensorTopic = "lab/group9/devices/" + deviceId + "/sensors";
