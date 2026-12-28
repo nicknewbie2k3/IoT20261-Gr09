@@ -3,6 +3,7 @@ const state = {
   settingsLoadedFor: null,
   sliderDragging: false,
   savingAuto: false,
+  pollSeq: 0,
   limitsDirty: false,
   latestSnapshot: null,
   latestHistory: null,
@@ -585,19 +586,25 @@ function renderAlertLogs(rows) {
 }
 
 async function fetchAll() {
+  if (state.savingAuto) return;
+  const seq = ++state.pollSeq;
+  const reqDevId = state.activeDeviceId;
   try {
-    const devParam = state.activeDeviceId ? `device_id=${encodeURIComponent(state.activeDeviceId)}` : "";
+    const devParam = reqDevId ? `device_id=${encodeURIComponent(reqDevId)}` : "";
     const paramFilter = $("action-filter").value;
     const actionQs = [devParam, "limit=35", paramFilter ? `parameter=${encodeURIComponent(paramFilter)}` : ""]
       .filter(Boolean)
       .join("&");
 
     const [stateRes, histRes, actionRes, alertRes] = await Promise.all([
-      fetch(`/api/state${devParam ? "?" + devParam : ""}`).then((r) => r.json()),
-      fetch(`/api/history?limit=60${devParam ? "&" + devParam : ""}`).then((r) => r.json()),
-      fetch(`/api/logs/actions?${actionQs}`).then((r) => r.json()),
-      fetch(`/api/logs/alerts?limit=35${devParam ? "&" + devParam : ""}`).then((r) => r.json()),
+      fetch(`/api/state${devParam ? "?" + devParam : ""}`, { cache: "no-store" }).then((r) => r.json()),
+      fetch(`/api/history?limit=60${devParam ? "&" + devParam : ""}`, { cache: "no-store" }).then((r) => r.json()),
+      fetch(`/api/logs/actions?${actionQs}`, { cache: "no-store" }).then((r) => r.json()),
+      fetch(`/api/logs/alerts?limit=35${devParam ? "&" + devParam : ""}`, { cache: "no-store" }).then((r) => r.json()),
     ]);
+
+    // Discard stale poll if a user toggle, settings save, device switch, or newer poll happened mid-flight
+    if (seq !== state.pollSeq || state.savingAuto) return;
 
     if (stateRes.ok) {
       if (!state.activeDeviceId) state.activeDeviceId = stateRes.data.device_id;
@@ -881,6 +888,7 @@ function wireEvents() {
   });
 
   $("set-selector").addEventListener("change", async (e) => {
+    state.pollSeq++;
     state.activeDeviceId = e.target.value;
     state.settingsLoadedFor = null;
     state.limitsDirty = false;
@@ -905,9 +913,12 @@ function wireEvents() {
   $("btn-auto-toggle").addEventListener("click", async () => {
     if (!state.latestSnapshot || state.savingAuto) return;
     const btn = $("btn-auto-toggle");
-    const next = !state.latestSnapshot.settings.auto_control_enabled;
+    const prev = Boolean(state.latestSnapshot.settings.auto_control_enabled);
+    const next = !prev;
     state.savingAuto = true;
+    state.pollSeq++; // Invalidate any in-flight fetchAll() poll so it cannot revert the button
     btn.disabled = true;
+    state.latestSnapshot.settings.auto_control_enabled = next;
     setCircle("btn-auto-toggle", next);
     $("auto-status-note").textContent = next ? "Automatic" : "Manual";
 
@@ -917,10 +928,21 @@ function wireEvents() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ device_id: state.activeDeviceId, auto_control_enabled: next }),
       }).then((r) => r.json());
+      state.pollSeq++;
       if (res.ok && res.snapshot) {
         state.savingAuto = false;
         renderSnapshot(res.snapshot, null);
+      } else {
+        state.latestSnapshot.settings.auto_control_enabled = prev;
+        setCircle("btn-auto-toggle", prev);
+        $("auto-status-note").textContent = prev ? "Automatic" : "Manual";
+        $("save-toast").textContent = res.error || "Save failed";
       }
+    } catch (_) {
+      state.latestSnapshot.settings.auto_control_enabled = prev;
+      setCircle("btn-auto-toggle", prev);
+      $("auto-status-note").textContent = prev ? "Automatic" : "Manual";
+      $("save-toast").textContent = "Network error";
     } finally {
       state.savingAuto = false;
       btn.disabled = false;
@@ -943,6 +965,7 @@ function wireEvents() {
     }
     const cell = e.target.closest("[data-select-dev]");
     if (cell) {
+      state.pollSeq++;
       state.activeDeviceId = cell.dataset.selectDev;
       state.settingsLoadedFor = null;
       state.limitsDirty = false;

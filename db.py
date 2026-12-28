@@ -222,7 +222,7 @@ def init_control_tables():
                     cur.execute("ALTER TABLE control_settings DROP COLUMN IF EXISTS id;")
                 cur.execute("ALTER TABLE control_settings ADD PRIMARY KEY (device_id);")
 
-            # Ensure all settings columns exist
+            # Ensure all settings columns exist and use 0-100% soil defaults (not legacy raw ADC 0-4095)
             for col_sql in (
                 "ALTER TABLE control_settings ADD COLUMN IF NOT EXISTS soil_target INT NOT NULL DEFAULT 60;",
                 "ALTER TABLE control_settings ADD COLUMN IF NOT EXISTS soil_min INT NOT NULL DEFAULT 30;",
@@ -232,6 +232,15 @@ def init_control_tables():
                 "ALTER TABLE control_settings ADD COLUMN IF NOT EXISTS soil_dry_raw INT NOT NULL DEFAULT 2500;",
                 "ALTER TABLE control_settings ADD COLUMN IF NOT EXISTS soil_wet_raw INT NOT NULL DEFAULT 1050;",
                 "ALTER TABLE control_settings ADD COLUMN IF NOT EXISTS sensor_timeout_seconds INT NOT NULL DEFAULT 30;",
+                "ALTER TABLE control_settings ALTER COLUMN soil_target SET DEFAULT 60;",
+                "ALTER TABLE control_settings ALTER COLUMN soil_min SET DEFAULT 30;",
+                "ALTER TABLE control_settings ALTER COLUMN soil_max SET DEFAULT 85;",
+                "ALTER TABLE control_settings ALTER COLUMN soil_tolerance SET DEFAULT 5;",
+                """
+                UPDATE control_settings
+                SET soil_target = 60, soil_min = 30, soil_max = 85, soil_tolerance = 5
+                WHERE soil_target > 100 OR soil_min > 100 OR soil_max > 100 OR soil_tolerance > 100;
+                """,
             ):
                 cur.execute(col_sql)
 
