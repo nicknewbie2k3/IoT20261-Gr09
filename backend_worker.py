@@ -115,13 +115,16 @@ def on_message(client, userdata, msg):
         print(f"Rejected or failed payload: {e}")
 
 
-def on_connect(client, userdata, flags, rc):
+def on_connect(client, userdata, flags, rc, *args):
+    print(f"MQTT connection result: {rc}", flush=True)
     if rc == 0:
-        client.subscribe(MQTT_DEVICES_TOPIC)
-        client.subscribe(MQTT_LEGACY_TOPIC)
-        print(f"Subscribed to '{MQTT_DEVICES_TOPIC}' and legacy '{MQTT_LEGACY_TOPIC}'")
-    else:
-        print(f"MQTT connect failed with rc={rc}")
+        for topic in (MQTT_DEVICES_TOPIC, MQTT_LEGACY_TOPIC):
+            result, mid = client.subscribe(topic, qos=0)
+            print(f"Subscribe requested: {topic}, result={result}, mid={mid}", flush=True)
+
+
+def on_subscribe(client, userdata, mid, granted_qos, *args):
+    print(f"Subscription response: mid={mid}, results={granted_qos}", flush=True)
 
 
 if __name__ == "__main__":
@@ -129,6 +132,7 @@ if __name__ == "__main__":
 
     client = mqtt.Client()
     client.on_connect = on_connect
+    client.on_subscribe = on_subscribe
     client.on_message = on_message
     if MQTT_USERNAME:
         client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD or None)

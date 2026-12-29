@@ -15,12 +15,12 @@ constexpr uint8_t RELAY_OFF = HIGH;
 constexpr unsigned long RELAY_MAX_MS = 10000;
 
 // Wi-Fi: on real ESP32 use your Wi-Fi/hotspot; on Wokwi use "Wokwi-GUEST" / ""
-const char* WIFI_SSID = "YOUR_SSID";
-const char* WIFI_PASS = "YOUR_PASSWORD";
+const char* WIFI_SSID = "iPhone";
+const char* WIFI_PASS = "1234567890";
 
 // Use "broker.hivemq.com" to connect IRL ESP32s + Wokwi ESP32s together,
 // or your PC LAN IP for local Mosquitto.
-const char* MQTT_BROKER = "YOUR_IP";
+const char* MQTT_BROKER = "broker.emqx.io";
 constexpr uint16_t MQTT_PORT = 1883;
 
 // Chân cảm biến
